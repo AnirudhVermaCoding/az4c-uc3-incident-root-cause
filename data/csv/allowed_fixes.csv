@@ -1,0 +1,30 @@
+service,fix,notes,is_synthetic
+web-frontend,rollback,Roll back to the previous version,1
+web-frontend,revert_config,Revert the last config change,1
+web-frontend,restart,"Rolling restart, one instance at a time",1
+web-frontend,scale_up,Add instances up to 2x the current count,1
+checkout-api,rollback,Roll back to the previous version,1
+checkout-api,revert_config,Revert the last config change,1
+checkout-api,restart,"Rolling restart, one instance at a time",1
+checkout-api,scale_up,Add instances up to 2x the current count,1
+payment-adapter,rollback,Roll back to the previous version,1
+payment-adapter,revert_config,Revert the last config change,1
+payment-adapter,restart,"Rolling restart, one instance at a time",1
+order-service,rollback,Roll back to the previous version,1
+order-service,revert_config,Revert the last config change,1
+order-service,restart,"Rolling restart, one instance at a time",1
+order-service,scale_up,Add instances up to 2x the current count,1
+inventory-service,rollback,Roll back to the previous version,1
+inventory-service,revert_config,Revert the last config change,1
+inventory-service,restart,"Rolling restart, one instance at a time",1
+search-service,rollback,Roll back to the previous version,1
+search-service,revert_config,Revert the last config change,1
+search-service,restart,"Rolling restart, one instance at a time",1
+search-service,scale_up,Add instances up to 2x the current count,1
+auth-service,rollback,Roll back to the previous version,1
+auth-service,revert_config,Revert the last config change,1
+auth-service,restart,"Rolling restart, one instance at a time",1
+notification-service,rollback,Roll back to the previous version,1
+notification-service,revert_config,Revert the last config change,1
+notification-service,restart,"Rolling restart, one instance at a time",1
+notification-service,scale_up,Add instances up to 2x the current count,1

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result for use case 3: IT incident root-cause desk",
+  "type": "object",
+  "required": [
+    "case_id",
+    "decision",
+    "reason_code",
+    "amount",
+    "citations",
+    "needs_human",
+    "trace_id"
+  ],
+  "properties": {
+    "case_id": {
+      "type": "string"
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "rollback",
+        "revert_config",
+        "restart",
+        "scale_up",
+        "escalate"
+      ]
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": [
+        "DEPLOY_REGRESSION",
+        "CONFIG_CHANGE",
+        "MEMORY_LEAK",
+        "LOAD_SATURATION",
+        "EXTERNAL_PROVIDER",
+        "INSUFFICIENT_EVIDENCE"
+      ]
+    },
+    "amount": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "needs_human": {
+      "type": "boolean"
+    },
+    "trace_id": {
+      "type": "string"
+    },
+    "root_cause_service": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "root_cause_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fix_target": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "timeline": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "other_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

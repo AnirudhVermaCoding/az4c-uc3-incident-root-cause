@@ -1,0 +1,14 @@
+{
+  "case_id": "UC3-S05",
+  "decision": "escalate",
+  "reason_code": [
+    "INSUFFICIENT_EVIDENCE"
+  ],
+  "amount": null,
+  "must_cite": [
+    "ALR-0121"
+  ],
+  "needs_human": false,
+  "root_cause_service": null,
+  "root_cause_ref": null
+}

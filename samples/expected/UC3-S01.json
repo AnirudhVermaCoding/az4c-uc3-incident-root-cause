@@ -1,0 +1,15 @@
+{
+  "case_id": "UC3-S01",
+  "decision": "rollback",
+  "reason_code": [
+    "DEPLOY_REGRESSION"
+  ],
+  "amount": null,
+  "must_cite": [
+    "ALR-0137",
+    "DEP-3037"
+  ],
+  "needs_human": true,
+  "root_cause_service": "checkout-api",
+  "root_cause_ref": "DEP-3037"
+}

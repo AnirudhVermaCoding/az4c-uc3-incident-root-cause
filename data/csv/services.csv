@@ -1,0 +1,9 @@
+service,team,tier,is_synthetic
+web-frontend,Storefront,1,1
+checkout-api,Checkout,1,1
+payment-adapter,Payments,1,1
+order-service,Orders,1,1
+inventory-service,Catalogue,1,1
+search-service,Catalogue,2,1
+auth-service,Platform,1,1
+notification-service,Platform,2,1

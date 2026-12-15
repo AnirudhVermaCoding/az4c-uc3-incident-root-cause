@@ -1,0 +1,1 @@
+{"decision":"restart","reason_code":["MEMORY_LEAK"],"amount":null,"must_cite":["ALR-0105"],"needs_human":true,"root_cause_service":"order-service","root_cause_ref":null}

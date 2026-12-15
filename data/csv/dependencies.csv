@@ -1,0 +1,11 @@
+service,depends_on,is_synthetic
+web-frontend,checkout-api,1
+web-frontend,search-service,1
+web-frontend,auth-service,1
+checkout-api,payment-adapter,1
+checkout-api,inventory-service,1
+checkout-api,order-service,1
+checkout-api,auth-service,1
+order-service,inventory-service,1
+order-service,notification-service,1
+search-service,inventory-service,1

@@ -1,0 +1,1 @@
+{"decision":"rollback","reason_code":["DEPLOY_REGRESSION"],"amount":null,"must_cite":["ALR-0159","DEP-3054"],"needs_human":true,"root_cause_service":"payment-adapter","root_cause_ref":"DEP-3054"}

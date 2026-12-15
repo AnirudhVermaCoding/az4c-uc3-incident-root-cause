@@ -1,0 +1,1 @@
+{"decision":"revert_config","reason_code":["CONFIG_CHANGE"],"amount":null,"must_cite":["ALR-0162","CHG-7038"],"needs_human":true,"root_cause_service":"checkout-api","root_cause_ref":"CHG-7038"}

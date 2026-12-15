@@ -1,0 +1,15 @@
+{
+  "case_id": "UC3-S04",
+  "decision": "revert_config",
+  "reason_code": [
+    "CONFIG_CHANGE"
+  ],
+  "amount": null,
+  "must_cite": [
+    "ALR-0131",
+    "CHG-7021"
+  ],
+  "needs_human": true,
+  "root_cause_service": "inventory-service",
+  "root_cause_ref": "CHG-7021"
+}

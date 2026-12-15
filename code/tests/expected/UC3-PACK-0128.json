@@ -1,0 +1,1 @@
+{"decision":"escalate","reason_code":["EXTERNAL_PROVIDER"],"amount":null,"must_cite":["ALR-0128","PayNimbus payment gateway"],"needs_human":false,"root_cause_service":"payment-adapter","root_cause_ref":"PayNimbus payment gateway"}

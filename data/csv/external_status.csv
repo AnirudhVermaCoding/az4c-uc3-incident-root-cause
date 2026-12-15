@@ -1,0 +1,4 @@
+provider,service_affected,start_at,end_at,status,is_synthetic
+PayNimbus payment gateway,payment-adapter,2026-10-09T18:56,2026-10-09T20:03,degraded,1
+TextRelay SMS gateway,notification-service,2026-10-06T00:26,2026-10-06T01:36,partial outage,1
+PayNimbus payment gateway,payment-adapter,2026-10-13T15:51,2026-10-13T16:06,maintenance,1

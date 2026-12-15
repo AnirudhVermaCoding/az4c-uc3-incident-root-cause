@@ -1,0 +1,14 @@
+{
+  "case_id": "UC3-S03",
+  "decision": "scale_up",
+  "reason_code": [
+    "LOAD_SATURATION"
+  ],
+  "amount": null,
+  "must_cite": [
+    "ALR-0144"
+  ],
+  "needs_human": false,
+  "root_cause_service": "search-service",
+  "root_cause_ref": null
+}
