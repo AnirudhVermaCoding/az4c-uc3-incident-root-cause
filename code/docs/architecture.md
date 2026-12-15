@@ -1,59 +1,59 @@
-# Architecture and trust boundaries
+# Architecture
 
 ```mermaid
 flowchart TD
-    A[Case alert_id] --> O[LLM orchestrator route]
-    O --> P[Provider specialist]
-    O --> C[Changes and dependencies specialist]
-    P <-->|parallel| C
-    P --> S[Deterministic policy evaluator]
-    C --> S
-    O --> T[Telemetry specialist when needed]
-    O --> R[Resources specialist]
-    T --> S
-    R --> S
-    S --> V[Draft 2020-12 + Pydantic validation]
-    V --> Q{Approval required?}
-    Q -->|yes| I[Pure LangGraph interrupt]
-    I --> U[CLI or loopback dashboard]
-    U -->|approve / reject / bounded change| I
-    Q -->|no| F[Finalize]
-    I --> F
-    F --> X[SQLite outbox]
-    X --> M[Atomic idempotent mock JSONL replay]
-    F --> J[Atomic result JSON]
+    CASE["case.json<br/>alert_id"] --> PRE["preflight (deterministic tools)<br/>alert, dependency closure, IP2 coverage, candidate refs"]
+    PRE -->|"IP2 fails: fewer than 30 usable minutes"| DEC
+    PRE --> PLAN["Orchestrator · plan (LLM)<br/>chooses specialists, questions, tools"]
+    PLAN --> GATE{"coverage / gap gate<br/>(deterministic)"}
+    GATE -->|"required specialist missing<br/>(at most 2 revisions)"| REV["Orchestrator · revise (LLM)"]
+    REV --> GATE
+    GATE -->|"still missing after 2 revisions"| ADD["gate_added"] --> SPEC
+    GATE -->|pending dispatch| SPEC
+    subgraph SPEC["Specialists (LLM + tools, at most 1 follow-up tool round)"]
+        TEL["Telemetry<br/>metric_coverage · signal_episodes · metric_window"]
+        PRV["Provider<br/>provider_incidents · runbook_section"]
+        CHG["Change & Dependency<br/>dependency_graph · candidate_changes · change_note_facts · signal_episodes"]
+        RES["Resource Pressure<br/>memory_trend · load_profile · allowed_fixes"]
+    end
+    SPEC --> VER{"verify (deterministic)<br/>IDs and times grounded in own tool outputs,<br/>classification recomputed by policy.py"}
+    VER -->|"feedback, up to 2 retries"| SPEC
+    VER -->|"still wrong: unverified, IP9"| DEC
+    VER --> GATE
+    GATE -->|"all required evidence verified"| DEC["Orchestrator · decide (LLM)<br/>DecisionProposal"]
+    DEC --> PC{"policy_check<br/>(policy.decide)"}
+    PC -->|"feedback, up to 2 retries"| DEC
+    PC -->|"pass, or escalate IP9"| RESULT["result: schema + invariants"]
+    RESULT -->|"plain run / --auto-approve / no approval needed"| FIN
+    RESULT -->|"--await-approval and needs_human"| PEND["pending proposal<br/>out/workflow.sqlite"]
+    PEND --> UI["approval screen (127.0.0.1)<br/>or approve CLI"]
+    UI -->|reject| NOTHING["nothing written"]
+    UI -->|"approve: fingerprint unchanged"| FIN["finalize: one DB transaction<br/>(status + result + outbox)"]
+    FIN --> OUTBOX["outbox replay (idempotent by event_id)"]
+    OUTBOX --> ITSM["mock_system/itsm_incidents.jsonl"]
+    OUTBOX --> OPS["mock_system/ops_actions.jsonl"]
+    FIN --> OUT["--out result.json (atomic)"]
+
+    DATA[("DATA_DIR<br/>ops.sqlite + docs/")] -. "read-only, parameterised" .-> TOOLS["Toolbox (agents.py)<br/>typed read-only tools"]
+    TOOLS -.-> PRE
+    TOOLS -.-> SPEC
+    LLMN["llm.py: Groq/Gemini, retries, Retry-After,<br/>fallback model, per-run budget"] -.-> PLAN & REV & SPEC & DEC
+    TRACE["out/traces/&lt;run_id&gt;.jsonl<br/>every model call, tool call, gate, verify"] -.- LLMN
 ```
 
-The orchestrator uses the configured Gemini adapter; specialists use the
-configured model set with the same bounded transient retry/fallback behavior.
-No model selects a root cause or performs an operation. It may route and name
-tools only; replies are validated against strict Pydantic contracts. Provider
-and change checks run concurrently, and the deterministic IP3 provider rule
-wins over any internal candidate. Telemetry can be skipped after a provider
-overlap; resources and both safety-critical primary checks are mandatory.
+## Responsibilities
 
-The evidence boundary consists of parameterized, read-only SQLite access and
-small typed document facts. SQL identifiers are fixed in code, all values are
-bound parameters, and the SQLite connection is query-only. Runbooks contribute
-normal p95 values and allowed-fix references. Change notes contribute only
-service, setting, and old/new values after a constrained heading parse.
-Commit messages, prose, and arbitrary document bodies are excluded from model
-prompts. In particular, instruction-like strings in change/deployment source
-fields remain opaque, unused source text.
+| Module | Owns |
+| --- | --- |
+| `data.py` | Read-only SQLite and document access. Change notes give header fields only; commit messages are never selected. |
+| `policy.py` | The incident policy as small rules (IP2–IP10), `gather_facts`, `decide`, the coverage gate and `build_result`. |
+| `agents.py` | Tools and their Pydantic argument checks, the specialists and the orchestrator, verification, and the LangGraph `StateGraph`. |
+| `llm.py` | The OpenAI-compatible HTTP client: typed outcomes, retries, fallback, budget, and a log entry per attempt. |
+| `runtime.py` | Run modes, schema validation, the SQLite run store, the outbox, the mock records, traces and approval. |
+| `dashboard.py` | The approval screen: a Flask page on the loopback address that uses the same approval service as the CLI. |
+| `__main__.py` | `run`, `eval`, `approve`, `dashboard`, with exit codes 0/2/1. |
 
-Policy evaluation uses valid distinct metric minutes in `[T-60,T)`, rejects
-future data, and never fills missing values. Signal episodes are tracked
-separately for errors and latency, with known healthy predecessors and a strict
-1–15 minute change-to-episode delay. Dependency failures are compared before
-the alerting service. Provider intervals use half-open overlap; maintenance is
-excluded. Memory and traffic checks use fixed windows and documented sample
-minimums. If a target is missing, ambiguous, unsupported, or not in the service
-allowlist, the system escalates instead of inventing an operation.
-
-LangGraph's SQLite checkpointer stores pre-approval state so a restarted
-approval resumes without replaying model work. The outbox uses stable event IDs
-and SQLite uniqueness; JSON and JSONL files are replaced atomically. Dashboard
-approval includes the current proposal hash to protect against stale reviews.
-Traces retain routes, tool names, elapsed times, usage counts, policy rules and
-attempt numbers while omitting model prompts, replies, secrets, and free-form
-source text.
+The model never sees free text written by people (commit messages, change-note bodies, runbook prose,
+allowlist notes). It sees only typed facts with a source tag. The deterministic policy is the referee: an
+agent's answer is accepted only when it matches the recomputed rule and only cites what its own tools
+returned.

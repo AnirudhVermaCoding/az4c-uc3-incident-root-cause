@@ -1,0 +1,79 @@
+{
+  "score": 96.9,
+  "cases": 23,
+  "fully_correct": 22,
+  "per_case": {
+    "UC3-PACK-0105": 1.0,
+    "UC3-PACK-0109": 1.0,
+    "UC3-PACK-0110": 1.0,
+    "UC3-PACK-0114": 1.0,
+    "UC3-PACK-0117": 1.0,
+    "UC3-PACK-0122": 1.0,
+    "UC3-PACK-0126": 1.0,
+    "UC3-PACK-0127": 1.0,
+    "UC3-PACK-0128": 1.0,
+    "UC3-PACK-0129": 1.0,
+    "UC3-PACK-0130": 1.0,
+    "UC3-PACK-0134": 1.0,
+    "UC3-PACK-0139": 1.0,
+    "UC3-PACK-0147": 1.0,
+    "UC3-PACK-0148": 1.0,
+    "UC3-PACK-0149": 1.0,
+    "UC3-PACK-0153": 1.0,
+    "UC3-PACK-0154": 1.0,
+    "UC3-PACK-0155": 1.0,
+    "UC3-PACK-0159": 1.0,
+    "UC3-PACK-0162": 1.0,
+    "UC3-PACK-0164": 1.0,
+    "UC3-PACK-0168": 0.2857142857142857
+  },
+  "missed": {
+    "UC3-PACK-0168": [
+      "decision",
+      "needs_human",
+      "root_cause_service",
+      "root_cause_ref",
+      "reason_code"
+    ]
+  },
+  "model_calls": 185,
+  "tokens": 143085,
+  "rate_limited": 57,
+  "model_fallback_calls": 0,
+  "decision_paths": {
+    "IP2 coverage stop": 1,
+    "technical fallback": 1,
+    "verified evidence": 21
+  },
+  "decision_path": {
+    "UC3-PACK-0105": "verified evidence",
+    "UC3-PACK-0109": "verified evidence",
+    "UC3-PACK-0110": "verified evidence",
+    "UC3-PACK-0114": "verified evidence",
+    "UC3-PACK-0117": "verified evidence",
+    "UC3-PACK-0122": "verified evidence",
+    "UC3-PACK-0126": "verified evidence",
+    "UC3-PACK-0127": "verified evidence",
+    "UC3-PACK-0128": "verified evidence",
+    "UC3-PACK-0129": "verified evidence",
+    "UC3-PACK-0130": "verified evidence",
+    "UC3-PACK-0134": "IP2 coverage stop",
+    "UC3-PACK-0139": "verified evidence",
+    "UC3-PACK-0147": "verified evidence",
+    "UC3-PACK-0148": "verified evidence",
+    "UC3-PACK-0149": "verified evidence",
+    "UC3-PACK-0153": "verified evidence",
+    "UC3-PACK-0154": "verified evidence",
+    "UC3-PACK-0155": "verified evidence",
+    "UC3-PACK-0159": "verified evidence",
+    "UC3-PACK-0162": "verified evidence",
+    "UC3-PACK-0164": "verified evidence",
+    "UC3-PACK-0168": "technical fallback: decision failed the policy check after 2 retries"
+  },
+  "models": {
+    "orchestrator": "groq:openai/gpt-oss-120b",
+    "specialist": "groq:openai/gpt-oss-20b",
+    "fallback": "groq:qwen/qwen3.8-27b"
+  },
+  "weights": "equal weight per scored field present in each expected file"
+}

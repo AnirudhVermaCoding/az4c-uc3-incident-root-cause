@@ -1,903 +1,358 @@
+"""Run lifecycle: diagnose -> validate -> (await approval) -> finalize through an outbox.
+
+Finalize order: one DB transaction stores status, result and outbox events; an idempotent replay appends
+them to mock_system/*.jsonl (de-duplicated by event_id); then the result JSON is written atomically.
+Startup only replays undelivered outbox rows.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
-import threading
 import uuid
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
 from jsonschema import Draft202012Validator
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
-from pydantic import ValidationError
 
-from .agents import SpecialistAgents
-from .data import EvidenceStore
-from .domain import IncidentResult, ReviewReply
-from .llm import JsonModel, OpenAICompatibleModels
-from .policy import diagnose
+from . import policy
+from .agents import IncidentDesk
+from .data import DataPack
+from .domain import Case, IncidentResult
+from .llm import LLM, Budget
 
-
-CODE_DIR = Path(__file__).resolve().parent.parent
+CODE_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = CODE_DIR.parent
-MOCK_DIR = REPO_DIR / "mock_system"
-_REPLAY_LOCK = threading.Lock()
+REMEDIATIONS = {"rollback", "revert_config", "restart", "scale_up"}
+REASON_FOR = {"rollback": {"DEPLOY_REGRESSION"}, "revert_config": {"CONFIG_CHANGE"}, "restart": {"MEMORY_LEAK"},
+              "scale_up": {"LOAD_SATURATION"}, "escalate": {"EXTERNAL_PROVIDER", "INSUFFICIENT_EVIDENCE"}}
 
 
-class RunState(TypedDict, total=False):
-    run_id: str
-    case: dict[str, Any]
-    out_path: str
-    auto_approve: bool
-    trace: list[dict[str, Any]]
-    attempt: int
-    feedback: str
-    skip_review: bool
-    proposal: dict[str, Any]
-    evidence_summary: dict[str, Any]
-    result: dict[str, Any] | None
-    status: str
-    approval_action: str
-    approval_response: dict[str, Any]
-    approval_needs_review: bool
+class InputError(ValueError):
+    """Bad case, unknown alert/run, or a refused approval: CLI exit code 2."""
 
 
-def canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def proposal_hash(value: dict[str, Any]) -> str:
-    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+def sha(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
-def atomic_json(path: Path, value: Any) -> None:
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(value, stream, indent=2, ensure_ascii=False)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_name, path)
-    except Exception:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
         raise
 
 
-def _lock_file(path: Path):
-    class Lock:
-        def __enter__(self):
-            self.stream = path.open("a+b")
-            if os.name == "nt":
-                import msvcrt
+class Tracer:
+    """Appends one JSON line per event to out/traces/<trace_id>.jsonl. Never prompts, keys or reasoning."""
 
-                self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
+    def __init__(self, path: Path, run_id: str):
+        self.path, self.run_id = path, run_id
+        path.parent.mkdir(parents=True, exist_ok=True)
 
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX)
-            return self
-
-        def __exit__(self, *_):
-            if os.name == "nt":
-                import msvcrt
-
-                self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
-            self.stream.close()
-
-    return Lock()
+    def __call__(self, event: dict[str, Any]) -> None:
+        line = {"ts": now(), "trace_id": self.run_id, "run_id": self.run_id, **event}
+        with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(line, default=str) + "\n")
 
 
-class IncidentRuntime:
-    def __init__(
-        self,
-        data_dir: Path,
-        model: JsonModel | None = None,
-        *,
-        out_dir: Path | None = None,
-        mock_dir: Path | None = None,
-    ):
-        self.data_dir = data_dir.resolve()
-        self.store = EvidenceStore(self.data_dir)
-        self.out_dir = (out_dir or CODE_DIR / "out").resolve()
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.mock_dir = (mock_dir or MOCK_DIR).resolve()
-        self.db_path = self.out_dir / "workflow.sqlite"
-        self.connection = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA journal_mode = WAL")
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.checkpoint_connection = sqlite3.connect(
-            self.db_path, timeout=30, check_same_thread=False
-        )
-        self.checkpoint_connection.row_factory = sqlite3.Row
-        self.saver = SqliteSaver(self.checkpoint_connection)
-        self.saver.setup()
-        self._create_tables()
-        self.model = model
-        self.validator = Draft202012Validator(
-            json.loads((REPO_DIR / "schema" / "result.schema.json").read_text(encoding="utf-8"))
-        )
-        self.graph = self._build_graph()
-        self._recover_runs()
-        self._replay_outbox()
+def validate_result(result: dict[str, Any], schema: dict[str, Any]) -> None:
+    """Official Draft 2020-12 schema plus the cross-field invariants of the policy."""
+    errors = sorted(Draft202012Validator(schema).iter_errors(result), key=lambda e: list(e.path))
+    if errors:
+        raise ValueError(f"result fails schema: {errors[0].message}")
+    r = IncidentResult.model_validate(result)
+    problems = []
+    if r.reason_code not in REASON_FOR[r.decision]:
+        problems.append(f"{r.decision} cannot carry {r.reason_code} (IP10)")
+    if r.needs_human != (r.decision in policy.NEEDS_HUMAN):
+        problems.append("needs_human must be true exactly for rollback, revert_config and restart (IP11)")
+    if r.decision == "escalate" and r.fix_target is not None:
+        problems.append("an escalation has no fix_target")
+    if r.decision in ("rollback", "revert_config") and (not r.root_cause_ref or r.fix_target != r.root_cause_ref):
+        problems.append("rollback/revert_config must target the recorded change id")
+    if r.decision in ("restart", "scale_up") and (not r.root_cause_service or r.fix_target != r.root_cause_service):
+        problems.append("restart/scale_up must target the root-cause service")
+    if r.reason_code == "INSUFFICIENT_EVIDENCE" and r.root_cause_ref is not None:
+        problems.append("INSUFFICIENT_EVIDENCE has no root_cause_ref")
+    if r.root_cause_ref and r.root_cause_ref not in r.citations:
+        problems.append("root_cause_ref must be cited")
+    if [e["at"] for e in r.timeline] != sorted(e["at"] for e in r.timeline):
+        problems.append("timeline is not in time order")
+    if problems:
+        raise ValueError("result invariants: " + "; ".join(problems))
 
-    def close(self) -> None:
+
+class Runtime:
+    def __init__(self, data_dir: Path, out_dir: Path = CODE_DIR / "out", mock_dir: Path = REPO_DIR / "mock_system",
+                 llm_factory: Callable[[Callable, Budget], Any] | None = None,
+                 echo: Callable[[str], None] | None = None):
+        self.pack = DataPack(data_dir)
+        self.out_dir, self.mock_dir = out_dir, mock_dir
+        schema_path = self.pack.root / "schema" / "result.schema.json"
+        if not schema_path.is_file():
+            schema_path = REPO_DIR / "schema" / "result.schema.json"
+        self.schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.llm_factory = llm_factory or (lambda log, budget: LLM(log, budget))
+        self.echo = echo or (lambda text: print(text, file=sys.stderr))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = out_dir / "workflow.sqlite"
+        with self._db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, case_id TEXT, status TEXT NOT NULL,
+                    out_path TEXT, case_json TEXT, proposal TEXT, proposal_hash TEXT, fingerprint TEXT,
+                    result TEXT, approval TEXT, created_at TEXT, updated_at TEXT);
+                CREATE TABLE IF NOT EXISTS outbox (event_id TEXT PRIMARY KEY, run_id TEXT, file TEXT,
+                    line TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);""")
+        self.replay_outbox()
+        self.last_budget: Budget | None = None
+
+    def _db(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        return closing(db)  # type: ignore[return-value]
+
+    # ---------------- diagnosis ----------------
+    def diagnose(self, case: dict[str, Any], run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
-            self.connection.close()
+            parsed = Case.model_validate(case)
+            alert = self.pack.alert(parsed.alert_id)
+        except (ValueError, LookupError) as exc:
+            raise InputError(str(exc)) from exc
+        log = Tracer(self.out_dir / "traces" / f"{run_id}.jsonl", run_id)
+        budget = Budget()
+        self.last_budget = budget
+        llm = self.llm_factory(log, budget)            # raises ConfigError before any work if unconfigured
+        log({"kind": "run_start", "case_id": parsed.case_id, "alert_id": alert.alert_id,
+             "models": {k: f"{v.provider}:{v.model}" for k, v in getattr(llm, "models", {}).items()}})
+        try:
+            facts = policy.gather_facts(self.pack, alert)
+            state = IncidentDesk(self.pack, alert, facts, llm, log).run()
         finally:
-            self.checkpoint_connection.close()
+            close = getattr(llm, "close", None)
+            if close:
+                close()
+        decision = state["proposal"]
+        result = policy.build_result(parsed.case_id, run_id, facts, decision)
+        validate_result(result, self.schema)
+        team = sorted(state.get("findings", {}))
+        info = {"facts": facts, "plan": state.get("plan"), "team": team, "dispatched": state.get("dispatched", []),
+                "unverified": state.get("unverified", {}), "findings": state.get("findings", {}),
+                "budget": {"model_calls": budget.calls, "tool_calls": budget.tool_calls, "tokens": budget.tokens,
+                           "rate_limited": budget.rate_limited}}
+        log({"kind": "run_end", "result": {k: result[k] for k in
+                                           ("decision", "reason_code", "root_cause_service", "root_cause_ref",
+                                            "fix_target", "needs_human")}, **info["budget"]})
+        self._summary(alert.alert_id, info, result)
+        return result, info
 
-    def _create_tables(self) -> None:
-        self.connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS app_runs (
-                run_id TEXT PRIMARY KEY,
-                case_json TEXT NOT NULL,
-                out_path TEXT NOT NULL,
-                status TEXT NOT NULL,
-                proposal_json TEXT,
-                result_json TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS outbox (
-                event_id TEXT PRIMARY KEY,
-                run_id TEXT NOT NULL,
-                stream TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                delivered INTEGER NOT NULL DEFAULT 0
-            );
-            """
-        )
-        self.connection.commit()
+    def _summary(self, alert_id: str, info: dict, result: dict) -> None:
+        plan = info.get("plan") or {}
+        lines = [f"[plan] {alert_id}: dispatch " + ", ".join(i["specialist"] for i in plan.get("dispatch", []))
+                 + f" | ran: {', '.join(info['dispatched']) or 'none (IP2 stop)'}"]
+        for name, problems in info["unverified"].items():
+            lines.append(f"[evidence] {name}: UNVERIFIED - {problems[0]}")
+        for name, finding in info["findings"].items():
+            lines.append(f"[evidence] {name}: {json.dumps(finding, separators=(',', ':'))[:220]}")
+        lines.append(f"[decision] {result['decision']} {result['reason_code']} root={result['root_cause_service']}/"
+                     f"{result['root_cause_ref']} target={result['fix_target']} needs_human={result['needs_human']}"
+                     f" | model calls {info['budget']['model_calls']}, tokens {info['budget']['tokens']}, "
+                     f"429s {info['budget']['rate_limited']}")
+        self.echo("\n".join(lines))
 
-    def _recover_runs(self) -> None:
-        rows = self.connection.execute(
-            "SELECT run_id, out_path, status, proposal_json, result_json FROM app_runs "
-            "WHERE status IN ('running', 'resuming', 'pending', 'approved', "
-            "'auto_approved', 'not_required', 'rejected')"
-        ).fetchall()
-        for row in rows:
-            lock_path = self.out_dir / "runs" / f"{row['run_id']}.resume.lock"
-            lock = _lock_file(lock_path) if row["status"] == "resuming" else nullcontext()
-            with lock:
-                current = self.connection.execute(
-                    "SELECT run_id, out_path, status, proposal_json, result_json "
-                    "FROM app_runs WHERE run_id = ?",
-                    (row["run_id"],),
-                ).fetchone()
-                if current is not None:
-                    self._recover_run(current)
-
-    def _recover_run(self, row: sqlite3.Row) -> None:
-        if row["status"] in {"approved", "auto_approved", "not_required"}:
-            if row["result_json"]:
-                self._persist_result(
-                    Path(row["out_path"]), json.loads(row["result_json"])
-                )
-            return
-        if row["status"] == "rejected":
-            return
-        if row["status"] == "resuming" and row["proposal_json"] is not None:
-            snapshot = self.graph.get_state(
-                {"configurable": {"thread_id": row["run_id"]}}
-            )
-            if not snapshot:
-                proposal = json.loads(row["proposal_json"])
-                self._save_run(row["run_id"], "pending", proposal, None)
-                self._persist_private_state(row["run_id"], {
-                    "run_id": row["run_id"],
-                    "status": "pending",
-                    "proposal": proposal,
-                    "proposal_hash": proposal_hash(proposal),
-                })
-                return
-        else:
-            snapshot = self.graph.get_state(
-                {"configurable": {"thread_id": row["run_id"]}}
-            )
-        values = snapshot.values if snapshot else {}
-        interrupted = bool(
-            snapshot
-            and any(getattr(task, "interrupts", ()) for task in snapshot.tasks)
-        )
-        if snapshot and not interrupted and "finalize" in snapshot.next:
-            snapshot = self.graph.invoke(
-                None,
-                config={"configurable": {"thread_id": row["run_id"]}},
-            )
-            values = snapshot
-            interrupted = bool(values.get("__interrupt__"))
-        elif snapshot:
-            values = snapshot.values
-        if interrupted and values.get("proposal"):
-            proposal = values["proposal"]
-            self._save_run(row["run_id"], "pending", proposal, None)
-            self._persist_private_state(row["run_id"], {
-                "run_id": row["run_id"],
-                "status": "pending",
-                "proposal": proposal,
-                "proposal_hash": proposal_hash(proposal),
-                "trace": self._redact_trace(values.get("trace", [])),
-            })
-        elif values.get("status") in {"approved", "auto_approved", "not_required"} and values.get("result"):
-            result = values["result"]
-            result["run_id"] = row["run_id"]
-            self._save_run(row["run_id"], values["status"], None, result)
-            self._persist_result(Path(row["out_path"]), result)
-        elif values.get("status") == "rejected":
-            self._save_run(row["run_id"], "rejected", None, None)
-
-    def _model_for(self, trace: list[dict[str, Any]]) -> JsonModel:
-        if self.model is not None:
-            return self.model
-        return OpenAICompatibleModels(trace.append)
-
-    def _build_graph(self):
-        builder = StateGraph(RunState)
-
-        def analyze(state: RunState) -> dict[str, Any]:
-            case = state["case"]
-            alert_id = case.get("input", {}).get("alert_id")
-            if not isinstance(alert_id, str) or not alert_id:
-                raise ValueError("case.input.alert_id must be a non-empty string")
-            alert = self.store.alert(alert_id)
-            attempt = state.get("attempt", 0)
-            trace = list(state.get("trace", []))
-            model = self._model_for(trace)
-            agents = SpecialistAgents(self.store, model, trace)
-            evidence = agents.collect(alert, attempt, state.get("feedback", ""))
-            trace.append({
-                "kind": "attempt",
-                "attempt": attempt,
-                "route_complete": True,
-            })
-            result, _ = diagnose(
-                case.get("case_id", "UC3"),
-                state["run_id"],
-                alert,
-                evidence,
-                trace,
-            )
-            errors = sorted(self.validator.iter_errors(result.model_dump()))
-            if errors:
-                raise ValueError(f"Result failed the official schema: {errors[0].message}")
-            summary = {
-                "providers": len(evidence["providers"]),
-                "deployments": [row["deploy_id"] for row in evidence["deployments"]],
-                "config_changes": [row["change_id"] for row in evidence["config_changes"]],
-                "valid_prior_hour_minutes": result.model_dump().get("valid_prior_hour_minutes"),
-            }
-            return {
-                "proposal": result.model_dump(),
-                "evidence_summary": summary,
-                "skip_review": (
-                    result.model_dump().get("valid_prior_hour_minutes", 0) < 30
-                ),
-                "trace": trace,
-            }
-
-        def review(state: RunState) -> dict[str, Any]:
-            trace = list(state.get("trace", []))
-            if state.get("skip_review", False):
-                trace.append({
-                    "kind": "review",
-                    "attempt": state.get("attempt", 0),
-                    "action": "skipped",
-                    "reason": "IP2 preflight below 30 valid prior minutes",
-                })
-                return {"trace": trace, "feedback": ""}
-            model = self._model_for(trace)
-            raw = model.complete(
-                "orchestrator.review",
-                "Review only whether the structured proposal has the cited evidence coverage. "
-                "Never change its diagnosis or action. Request rework only for a clear evidence gap. "
-                "Return JSON with action accept|rework and focus from the allowlist.",
-                {
-                    "proposal": {
-                        "decision": state["proposal"].get("decision"),
-                        "reason_code": state["proposal"].get("reason_code"),
-                        "needs_human": state["proposal"].get("needs_human"),
-                        "citation_count": len(state["proposal"].get("citations", [])),
-                        "timeline_event_types": [
-                            item.get("type") for item in state["proposal"].get("timeline", [])
-                        ],
-                    },
-                    "evidence_summary": {
-                        "provider_count": state.get("evidence_summary", {}).get("providers", 0),
-                        "deployment_count": len(state.get("evidence_summary", {}).get("deployments", [])),
-                        "config_count": len(state.get("evidence_summary", {}).get("config_changes", [])),
-                        "valid_prior_hour_minutes": state.get("evidence_summary", {}).get(
-                            "valid_prior_hour_minutes"
-                        ),
-                    },
-                    "allowed_focus": ["telemetry", "provider", "changes", "resources"],
-                    "attempt": state.get("attempt", 0),
-                    "maximum_reworks": 2,
-                },
-            )
-            try:
-                reply = ReviewReply.model_validate(raw)
-            except ValidationError as exc:
-                raise ValueError("Orchestrator returned an invalid review") from exc
-            attempt = state.get("attempt", 0)
-            should_rework = reply.action == "rework" and attempt < 2
-            trace.append({
-                "kind": "review",
-                "attempt": attempt,
-                "action": "rework" if should_rework else "accept",
-                "focus": reply.focus if should_rework else [],
-            })
-            return {
-                "feedback": ",".join(reply.focus) if should_rework else "",
-                "attempt": attempt + 1 if should_rework else attempt,
-                "trace": trace,
-            }
-
-        def approval(state: RunState) -> dict[str, Any]:
-            response = interrupt({
-                "type": "incident_approval",
-                "run_id": state["run_id"],
-                "proposal": state["proposal"],
-                "proposal_hash": proposal_hash(state["proposal"]),
-            })
-            return {"approval_response": response}
-
-        def process_approval(state: RunState) -> dict[str, Any]:
-            original = state["proposal"]
-            trace = list(state.get("trace", []))
-            response = state.get("approval_response", {})
-            action = response.get("action") if isinstance(response, dict) else None
-            if action == "reject":
-                trace.append({"kind": "approval", "action": "reject"})
-                return {
-                    "status": "rejected",
-                    "result": None,
-                    "proposal": {},
-                    "approval_needs_review": False,
-                    "trace": trace,
-                }
-            if action == "approve":
-                trace.append({"kind": "approval", "action": "approve"})
-                return {
-                    "status": "approved",
-                    "result": original,
-                    "approval_needs_review": False,
-                    "trace": trace,
-                }
-            if action != "change":
-                raise ValueError("Approval resume must be approve, reject, or change")
-            changed = response.get("change")
-            if not isinstance(changed, dict):
-                raise ValueError("change action requires a JSON change proposal")
-            reviewed = self._validate_change(original, changed, trace)
-            fresh = self._model_for(trace).complete(
-                "orchestrator.fresh_review",
-                "Freshly review a bounded proposal edit. Verify the decision, cause, target, "
-                "and evidence identity are unchanged. Return JSON {\"action\":\"accept\"}.",
-                {
-                    "original": {
-                        key: original.get(key)
-                        for key in ("decision", "reason_code", "root_cause_service", "root_cause_ref", "fix_target")
-                    },
-                    "changed": {
-                        key: reviewed.get(key)
-                        for key in ("decision", "reason_code", "root_cause_service", "root_cause_ref", "fix_target")
-                    },
-                    "editable_fields": ["timeline", "other_reasons"],
-                },
-            )
-            try:
-                fresh_reply = ReviewReply.model_validate(fresh)
-            except ValidationError as exc:
-                raise ValueError("Fresh review returned an invalid response") from exc
-            if fresh_reply.action != "accept":
-                raise ValueError("Fresh review did not accept the bounded change")
-            trace.append({"kind": "approval", "action": "change", "reviewed": True})
-            return {
-                "proposal": reviewed,
-                "approval_needs_review": True,
-                "status": "pending",
-                "trace": trace,
-            }
-
-        def finalize(state: RunState) -> dict[str, Any]:
-            result = state.get("result")
-            status = state.get("status")
-            if status == "rejected":
-                return {"status": "rejected", "result": None}
-            if result is None:
-                proposal = state.get("proposal")
-                if not isinstance(proposal, dict):
-                    raise ValueError("Finalization requires an approved proposal")
-                if proposal.get("needs_human") and not state.get("auto_approve", False):
-                    raise ValueError("A human approval is required before finalization")
-                result = proposal
-                status = (
-                    "auto_approved"
-                    if proposal.get("needs_human")
-                    else "not_required"
-                )
-            elif status is None:
-                raise ValueError("Finalization is missing its approval status")
-            result = {**result, "status": status, "approval_status": status}
-            self._validate_result(result)
-            self._enqueue_final_events(state["run_id"], result)
-            self._replay_outbox()
-            return {"result": result, "status": status}
-
-        builder.add_node("analyze", analyze)
-        builder.add_node("review", review)
-        builder.add_node("approval", approval)
-        builder.add_node("process_approval", process_approval)
-        builder.add_node("finalize", finalize)
-        builder.add_edge(START, "analyze")
-        builder.add_edge("analyze", "review")
-
-        def review_route(state: RunState) -> str:
-            return (
-                "approval"
-                if state["proposal"].get("needs_human") and not state.get("auto_approve", False)
-                else "finalize"
-            )
-
-        builder.add_conditional_edges("review", review_route, {
-            "approval": "approval",
-            "finalize": "finalize",
-        })
-        builder.add_edge("approval", "process_approval")
-        builder.add_conditional_edges(
-            "process_approval",
-            lambda state: "approval" if state.get("approval_needs_review") else "finalize",
-            {"approval": "approval", "finalize": "finalize"},
-        )
-        builder.add_edge("finalize", END)
-        return builder.compile(checkpointer=self.saver)
-
-    def _validate_change(
-        self,
-        original: dict[str, Any],
-        changed: dict[str, Any],
-        trace: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        self._validate_result(changed)
-        if set(changed) != set(original):
-            raise ValueError("Change must preserve the proposal fields")
-        editable = {"timeline", "other_reasons"}
-        if any(
-            changed.get(field) != original.get(field)
-            for field in original if field not in editable
-        ):
-            raise ValueError("Change is outside the bounded timeline/other_reasons scope")
-        allowed_timeline_keys = {
-            "at", "type", "ref", "service", "signals", "end_at", "status", "provider"
-        }
-        timeline = changed.get("timeline")
-        if not isinstance(timeline, list) or any(
-            not isinstance(item, dict) or set(item) - allowed_timeline_keys for item in timeline
-        ):
-            raise ValueError("Changed timeline contains unsupported fields")
-        original_timeline = original.get("timeline", [])
-        if any(item not in original_timeline for item in timeline):
-            raise ValueError("Changed timeline may only retain original evidence events")
-        if not any(item.get("type") == "alert" for item in timeline):
-            raise ValueError("Changed timeline must retain the triggering alert")
-        cause_ref = original.get("root_cause_ref")
-        if cause_ref and any(item.get("ref") == cause_ref for item in original_timeline) and not any(
-            item.get("ref") == cause_ref for item in timeline
-        ):
-            raise ValueError("Changed timeline must retain the root-cause event")
-        if original.get("decision") in {"restart", "scale_up"} and not any(
-            item.get("type") == ("memory" if original["decision"] == "restart" else "load")
-            for item in timeline
-        ):
-            raise ValueError("Changed timeline must retain the resource evidence event")
-        if any(not isinstance(item, str) or item not in original.get("other_reasons", [])
-               for item in changed.get("other_reasons", [])):
-            raise ValueError("Changed other_reasons may only retain original reason codes")
-        trace.append({"kind": "change_validation", "result": "valid"})
-        return changed
-
-    def _validate_result(self, value: dict[str, Any]) -> None:
-        errors = sorted(self.validator.iter_errors(value))
-        if errors:
-            raise ValueError(f"Result failed the official schema: {errors[0].message}")
-        parsed = IncidentResult.model_validate(value)
-        expected = {
-            "rollback": "DEPLOY_REGRESSION",
-            "revert_config": "CONFIG_CHANGE",
-            "restart": "MEMORY_LEAK",
-            "scale_up": "LOAD_SATURATION",
-        }
-        if parsed.decision in expected and parsed.reason_code != expected[parsed.decision]:
-            raise ValueError("Decision and reason code do not match")
-        escalation_reasons = {"EXTERNAL_PROVIDER", "INSUFFICIENT_EVIDENCE"}
-        if parsed.reason_code in escalation_reasons and parsed.decision != "escalate":
-            raise ValueError("Escalation reason requires the escalate decision")
-        if parsed.needs_human != (parsed.decision in {"rollback", "revert_config", "restart"}):
-            raise ValueError("needs_human must follow the UC3 approval policy")
-        if parsed.reason_code == "INSUFFICIENT_EVIDENCE" and (
-            parsed.root_cause_service is not None or parsed.root_cause_ref is not None
-        ):
-            raise ValueError("Insufficient-evidence results must have null cause fields")
-        if parsed.reason_code != "INSUFFICIENT_EVIDENCE" and parsed.root_cause_service is None:
-            raise ValueError("Supported causes require a root-cause service")
-        if parsed.reason_code == "EXTERNAL_PROVIDER" and (
-            parsed.root_cause_service is None or parsed.root_cause_ref is None
-        ):
-            raise ValueError("External-provider results require the provider cause")
-        if parsed.decision in {"rollback", "revert_config"} and parsed.root_cause_ref is None:
-            raise ValueError("Change and deployment actions require an exact source reference")
-        if parsed.amount is not None:
-            raise ValueError("UC3 amount must be null")
-        timeline = parsed.timeline
+    # ---------------- run ----------------
+    def run(self, case: dict[str, Any], out_path: Path, mode: str = "plain") -> dict[str, Any]:
+        """mode: plain (save now), auto (auto-approve), await (pause needs_human runs for approval)."""
+        run_id = f"run-{uuid.uuid4().hex[:12]}"
+        out_path = Path(out_path).resolve()
+        with self._db() as db:
+            db.execute("INSERT INTO runs (run_id, case_id, status, out_path, case_json, created_at, updated_at) "
+                       "VALUES (?,?,?,?,?,?,?)", (run_id, str(case.get("case_id")), "running", str(out_path),
+                                                  canonical(case), now(), now()))
         try:
-            times = [datetime.fromisoformat(item["at"]) for item in timeline]
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("Timeline events require valid timestamps") from exc
-        if times != sorted(times):
-            raise ValueError("Timeline must be chronological")
-        alert_refs = {
-            item.get("ref") for item in timeline if item.get("type") == "alert"
-        }
-        if not alert_refs or not alert_refs.issubset(set(parsed.citations)):
-            raise ValueError("Citations must include the triggering alert")
-        if not any(item.startswith("RUNBOOK:") for item in parsed.citations):
-            raise ValueError("Citations must include the runbook used")
-        if parsed.root_cause_ref and parsed.root_cause_ref not in parsed.citations:
-            raise ValueError("Citations must include the root-cause reference")
-
-    def start(self, case: dict[str, Any], out_path: Path, auto_approve: bool) -> dict[str, Any]:
-        run_id = str(uuid.uuid4())
-        resolved_out = self._validate_output_path(out_path)
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            occupied = self.connection.execute(
-                "SELECT run_id FROM app_runs WHERE out_path = ?", (str(resolved_out),)
-            ).fetchone()
-            if occupied:
-                raise ValueError("Output path is already reserved by another run")
-            if resolved_out.exists():
-                raise FileExistsError(f"Refusing to overwrite existing output: {resolved_out}")
-            self.connection.execute(
-                "INSERT INTO app_runs(run_id, case_json, out_path, status, created_at) "
-                "VALUES (?, ?, ?, 'running', ?)",
-                (run_id, canonical_json(case), str(resolved_out), datetime.now().isoformat(timespec="seconds")),
-            )
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
+            result, info = self.diagnose(case, run_id)
+        except BaseException:
+            with self._db() as db:
+                db.execute("UPDATE runs SET status='failed', updated_at=? WHERE run_id=?", (now(), run_id))
             raise
-        state: RunState = {
-            "run_id": run_id,
-            "case": case,
-            "out_path": str(resolved_out),
-            "auto_approve": auto_approve,
-            "trace": [],
-            "attempt": 0,
-            "feedback": "",
-        }
-        try:
-            completed = self.graph.invoke(
-                state,
-                config={"configurable": {"thread_id": run_id}},
-            )
-        except Exception:
-            self.connection.execute(
-                "UPDATE app_runs SET status = 'failed' WHERE run_id = ?", (run_id,)
-            )
-            self.connection.commit()
-            raise
-        if completed.get("__interrupt__"):
-            proposal = completed["proposal"]
-            self._save_run(run_id, "pending", proposal, None)
-            output = {
-                "run_id": run_id,
-                "status": "pending",
-                "proposal": proposal,
-                "proposal_hash": proposal_hash(proposal),
-                "trace": self._redact_trace(completed.get("trace", [])),
-            }
-            self._persist_private_state(run_id, output)
-        else:
-            output = completed.get("result") or {"run_id": run_id, "status": completed.get("status")}
-            output["run_id"] = run_id
-            output["trace"] = self._redact_trace(completed.get("trace", []))
-            if completed.get("status") == "rejected":
-                output = {"run_id": run_id, "status": "rejected"}
-                self._save_run(run_id, "rejected", None, None)
-                self._persist_private_state(run_id, output)
-                return output
-            status = completed.get("status", "completed")
-            self._save_run(run_id, status, None, output)
-            self._persist_private_state(run_id, {
-                "run_id": run_id,
-                "status": status,
-                "trace": output.get("trace", []),
-            })
-            self._persist_result(resolved_out, output)
-        return output
+        needs = result["needs_human"]
+        if mode == "await" and needs:
+            proposal = {"result": result, "plan": info["plan"], "team": info["team"],
+                        "findings": info["findings"], "allowlist_note": self._note(result)}
+            with self._db() as db:
+                db.execute("UPDATE runs SET status='pending', proposal=?, proposal_hash=?, fingerprint=?, "
+                           "updated_at=? WHERE run_id=?", (canonical(proposal), sha(proposal),
+                                                           policy.fingerprint(info["facts"]), now(), run_id))
+            self.echo(f"[approval] {result['decision']} of {result['fix_target']} awaits review. Approve with:\n"
+                      f"  python -m app approve {run_id} --action approve|reject\n"
+                      f"  or open the approval screen: python -m app dashboard")
+            return {"run_id": run_id, "status": "pending", "needs_human": True, "out": None, **info["budget"]}
+        status = ("auto_approved" if mode == "auto" else "not_collected") if needs else "not_required"
+        approval = {"required": needs, "status": status}
+        self._finalize(run_id, result, out_path, approval, info["facts"])
+        return {"run_id": run_id, "status": "finalized", "approval": status, "out": str(out_path), **info["budget"]}
 
-    def approve(
-        self,
-        run_id: str,
-        action: str,
-        change: dict[str, Any] | None = None,
-        expected_hash: str | None = None,
-    ) -> dict[str, Any]:
-        try:
-            canonical_run_id = str(uuid.UUID(run_id))
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ValueError("Invalid run_id: must be a canonical UUID") from exc
-        if run_id != canonical_run_id:
-            raise ValueError("Invalid run_id: must be a canonical UUID")
-        lock_path = self.out_dir / "runs" / f"{run_id}.resume.lock"
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock_file(lock_path):
-            return self._approve_locked(run_id, action, change, expected_hash)
+    def _note(self, result: dict) -> str | None:
+        target = result["root_cause_service"]
+        return self.pack.allowlist_note(target, result["decision"]) if target and result["decision"] in REMEDIATIONS \
+            else None
 
-    def _approve_locked(
-        self,
-        run_id: str,
-        action: str,
-        change: dict[str, Any] | None = None,
-        expected_hash: str | None = None,
-    ) -> dict[str, Any]:
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            row = self.connection.execute(
-                "SELECT status, out_path, proposal_json FROM app_runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
+    # ---------------- approval ----------------
+    def approve(self, run_id: str, action: str, by: str = "cli", reviewer: str | None = None,
+                comment: str | None = None, proposal_hash: str | None = None) -> dict[str, Any]:
+        if action == "change":
+            raise InputError("change: Part B feature, not in this build")
+        if action not in ("approve", "reject"):
+            raise InputError("action must be approve or reject")
+        with self._db() as db:
+            row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
-                raise ValueError(f"Unknown run_id: {run_id}")
-            if row["status"] != "pending" or row["proposal_json"] is None:
-                raise ValueError(f"Run is not pending (status={row['status']})")
-            proposal = json.loads(row["proposal_json"])
-            if expected_hash is not None and expected_hash != proposal_hash(proposal):
-                raise ValueError("Stale approval review; reload the current proposal")
-            if action == "change" and change is None:
-                raise ValueError("change requires --change-file")
-            claimed = self.connection.execute(
-                "UPDATE app_runs SET status = 'resuming' "
-                "WHERE run_id = ? AND status = 'pending' AND proposal_json = ?",
-                (run_id, row["proposal_json"]),
-            )
-            if claimed.rowcount != 1:
-                raise ValueError("Run approval is already being resumed")
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
-        resume = {"action": action}
-        if change is not None:
-            resume["change"] = change
+                raise InputError(f"unknown run {run_id}")
+            claimed = db.execute("UPDATE runs SET status='approving', updated_at=? WHERE run_id=? AND status='pending'",
+                                 (now(), run_id)).rowcount
+        if not claimed:
+            if row["status"] == "finalized" and action == "approve" and row["result"]:
+                atomic_write(Path(row["out_path"]), json.dumps(json.loads(row["result"]), indent=2) + "\n")
+                raise InputError(f"run {run_id} is already finalized; its result was re-emitted, no new events")
+            raise InputError(f"run {run_id} is {row['status']}, not pending")
         try:
-            completed = self.graph.invoke(
-                Command(resume=resume),
-                config={"configurable": {"thread_id": run_id}},
-            )
-        except Exception:
-            self.connection.execute(
-                "UPDATE app_runs SET status = 'pending' "
-                "WHERE run_id = ? AND status = 'resuming'",
-                (run_id,),
-            )
-            self.connection.commit()
-            raise
-        if completed.get("__interrupt__"):
-            changed_proposal = completed["proposal"]
-            self._save_run(run_id, "pending", changed_proposal, None)
-            output = {
-                "run_id": run_id,
-                "status": "pending",
-                "proposal": changed_proposal,
-                "proposal_hash": proposal_hash(changed_proposal),
-                "trace": self._redact_trace(completed.get("trace", [])),
-            }
-            self._persist_private_state(run_id, output)
-        elif completed.get("status") == "rejected":
-            output = {"run_id": run_id, "status": "rejected"}
-            self._save_run(run_id, "rejected", None, None)
-            self._persist_private_state(run_id, output)
-        else:
-            output = completed["result"]
-            output["run_id"] = run_id
-            output["trace"] = self._redact_trace(completed.get("trace", []))
-            self._save_run(run_id, completed.get("status", "approved"), None, output)
-            self._persist_private_state(run_id, {
-                "run_id": run_id,
-                "status": completed.get("status", "approved"),
-                "trace": output.get("trace", []),
-            })
-            self._persist_result(Path(row["out_path"]), output)
-        return output
-
-    def _save_run(
-        self,
-        run_id: str,
-        status: str,
-        proposal: dict[str, Any] | None,
-        result: dict[str, Any] | None,
-    ) -> None:
-        self.connection.execute(
-            "UPDATE app_runs SET status = ?, proposal_json = ?, result_json = ? WHERE run_id = ?",
-            (
-                status,
-                canonical_json(proposal) if proposal is not None else None,
-                canonical_json(result) if result is not None else None,
-                run_id,
-            ),
-        )
-        self.connection.commit()
-
-    def _validate_output_path(self, out_path: Path) -> Path:
-        resolved = out_path.resolve()
-        repo_root = REPO_DIR.resolve()
-        output_dir = (CODE_DIR / "out").resolve()
-        try:
-            resolved.relative_to(repo_root)
-        except ValueError:
-            pass
-        else:
-            try:
-                resolved.relative_to(output_dir)
-            except ValueError as exc:
-                raise ValueError(
-                    "Output inside the repository must be under code/out"
-                ) from exc
-        runtime_out_dirs = {self.out_dir, (CODE_DIR / "out").resolve()}
-        workflow_databases = {
-            self.db_path.resolve(),
-            (CODE_DIR / "out" / "workflow.sqlite").resolve(),
-        }
-        protected = {
-            out_dir / "outbox-replay.lock" for out_dir in runtime_out_dirs
-        }
-        for database in workflow_databases:
-            protected.add(database)
-            protected.update(
-                database.with_name(database.name + suffix)
-                for suffix in ("-wal", "-shm", "-journal")
-            )
-        private_runs_dirs = {out_dir / "runs" for out_dir in runtime_out_dirs}
-        is_private_run_path = any(
-            resolved == directory or directory in resolved.parents
-            for directory in private_runs_dirs
-        )
-        if resolved in protected or is_private_run_path:
-            raise ValueError("Output path is reserved for runtime state")
-        return resolved
-
-    def _persist_private_state(self, run_id: str, value: dict[str, Any]) -> None:
-        atomic_json(self.out_dir / "runs" / f"{run_id}.json", value)
-
-    def _persist_result(self, path: Path, result: dict[str, Any]) -> None:
-        resolved = path.resolve()
-        if resolved.exists():
-            try:
-                existing = json.loads(resolved.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise FileExistsError(
-                    f"Refusing to overwrite existing output: {resolved}"
-                ) from exc
-            if canonical_json(existing) == canonical_json(result):
-                return
-            raise FileExistsError(f"Refusing to overwrite existing output: {resolved}")
-        atomic_json(resolved, result)
-
-    def pending_runs(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            "SELECT run_id, proposal_json FROM app_runs WHERE status = 'pending' ORDER BY created_at"
-        ).fetchall()
-        return [
-            {
-                "run_id": row["run_id"],
-                "proposal": json.loads(row["proposal_json"]),
-                "proposal_hash": proposal_hash(json.loads(row["proposal_json"])),
-            }
-            for row in rows
-        ]
-
-    def _enqueue_final_events(self, run_id: str, result: dict[str, Any]) -> None:
-        alert_id = next(
-            (item.get("ref") for item in result.get("timeline", []) if item.get("type") == "alert"),
-            None,
-        )
-        ticket = {
-            "event_id": f"{run_id}:incident",
-            "run_id": run_id,
-            "case_id": result["case_id"],
-            "alert_id": alert_id,
-            "status": result.get("approval_status"),
-            "incident": result,
-        }
-        events = [("itsm_incidents.jsonl", ticket)]
-        if result["decision"] != "escalate" or result["reason_code"] == "EXTERNAL_PROVIDER":
-            action = {
-                "event_id": f"{run_id}:action",
-                "run_id": run_id,
-                "decision": result["decision"],
-                "reason_code": result["reason_code"],
-                "target": result.get("action_details"),
-                "vendor_follow_up": result["reason_code"] == "EXTERNAL_PROVIDER",
-            }
-            events.append(("ops_actions.jsonl", action))
-        with self.connection:
-            for stream, payload in events:
-                self.connection.execute(
-                    "INSERT OR IGNORE INTO outbox(event_id, run_id, stream, payload) VALUES (?, ?, ?, ?)",
-                    (payload["event_id"], run_id, stream, canonical_json(payload)),
-                )
-
-    def _replay_outbox(self) -> None:
-        rows = self.connection.execute(
-            "SELECT event_id, stream, payload FROM outbox WHERE delivered = 0 ORDER BY rowid"
-        ).fetchall()
-        lock_path = self.out_dir / "outbox-replay.lock"
-        with _REPLAY_LOCK, _lock_file(lock_path):
-            for row in rows:
-                target = self.mock_dir / row["stream"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                existing: list[str] = []
-                if target.is_file():
-                    existing = target.read_text(encoding="utf-8").splitlines()
-                event = json.loads(row["payload"])
-                if not any(
-                    (parsed := json.loads(line)).get("event_id") == row["event_id"]
-                    for line in existing if line.strip()
-                ):
-                    existing.append(canonical_json(event))
-                    self._atomic_lines(target, existing)
-                self.connection.execute(
-                    "UPDATE outbox SET delivered = 1 WHERE event_id = ?", (row["event_id"],)
-                )
-                self.connection.commit()
-
-    @staticmethod
-    def _atomic_lines(path: Path, lines: list[str]) -> None:
-        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                for line in lines:
-                    stream.write(line + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp_name, path)
-        except Exception:
-            try:
-                os.unlink(temp_name)
-            except FileNotFoundError:
-                pass
+            proposal = json.loads(row["proposal"])
+            if proposal_hash and proposal_hash != row["proposal_hash"]:
+                raise InputError("the proposal changed since it was displayed; reload and review again")
+            record = {"required": True, "status": "approved" if action == "approve" else "rejected", "by": by,
+                      "at": now(), **({"reviewer": reviewer[:80]} if reviewer else {}),
+                      **({"comment": comment[:500]} if comment else {})}
+            if action == "reject":
+                with self._db() as db:
+                    db.execute("UPDATE runs SET status='rejected', approval=?, updated_at=? WHERE run_id=?",
+                               (canonical(record), now(), run_id))
+                return {"run_id": run_id, "status": "rejected", "written": []}
+            result = proposal["result"]
+            facts = policy.gather_facts(self.pack, self.pack.alert(self._alert_id(result)))
+            if policy.fingerprint(facts) != row["fingerprint"]:
+                raise InputError("the evidence changed since the proposal was made; re-run the case")
+            validate_result(result, self.schema)
+            self._finalize(run_id, result, Path(row["out_path"]), record, facts)
+            return {"run_id": run_id, "status": "approved", "out": row["out_path"]}
+        except BaseException:
+            with self._db() as db:
+                db.execute("UPDATE runs SET status='pending', updated_at=? WHERE run_id=? AND status='approving'",
+                           (now(), run_id))
             raise
 
     @staticmethod
-    def _redact_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        redacted = []
-        for event in trace:
-            cleaned = {
-                key: value for key, value in event.items()
-                if key not in {"prompt", "response", "content", "payload", "message"}
-            }
-            redacted.append(cleaned)
-        return redacted
+    def _alert_id(result: dict) -> str:
+        return next(e["ref"] for e in result["timeline"] if e["type"] == "alert")
 
-    def resume_pending_after_restart(self) -> None:
-        self._replay_outbox()
+    def pending(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute("SELECT run_id, case_id, proposal, proposal_hash, created_at FROM runs "
+                              "WHERE status='pending' ORDER BY created_at").fetchall()
+        return [{"run_id": r["run_id"], "case_id": r["case_id"], "created_at": r["created_at"],
+                 "proposal_hash": r["proposal_hash"], "proposal": json.loads(r["proposal"])} for r in rows]
+
+    def recent(self, limit: int = 15) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute("SELECT run_id, case_id, status, result, approval, updated_at FROM runs WHERE status "
+                              "IN ('finalized','rejected') ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            result = json.loads(r["result"]) if r["result"] else {}
+            out.append({"run_id": r["run_id"], "case_id": r["case_id"], "status": r["status"],
+                        "updated_at": r["updated_at"], "approval": json.loads(r["approval"] or "{}"),
+                        **{k: result.get(k) for k in ("decision", "reason_code", "fix_target")}})
+        return out
+
+    # ---------------- finalize + outbox ----------------
+    def _events(self, run_id: str, result: dict, approval: dict, facts: dict) -> list[tuple[str, str, dict]]:
+        alert = facts["alert"]
+        ticket_id = f"INC-{run_id[4:]}"
+        vendor = None
+        if result["reason_code"] == "EXTERNAL_PROVIDER" and facts["providers"]:
+            p = facts["providers"][0]
+            vendor = {"provider": p["provider"], "window": f"{p['start_at']}..{p['end_at']}", "status": p["status"],
+                      "sent": False}
+        if vendor:
+            assignment = "vendor"
+        elif facts["coverage"] < policy.MIN_USABLE:
+            assignment = f"service team ({alert['service']}): restore monitoring"
+        else:
+            assignment = "on-call"
+        summary = (f"{alert['alert_id']} {alert['service']} {alert['metric']}={alert['value']}: {result['decision']} "
+                   f"{result['reason_code']}" + (f" -> {result['fix_target']}" if result["fix_target"] else ""))
+        ticket = {"event_id": f"{run_id}:ticket", "ticket_id": ticket_id, "trace_id": run_id, "run_id": run_id,
+                  "case_id": result["case_id"], "alert_id": alert["alert_id"], "service": alert["service"],
+                  "severity": alert["severity"], "opened_at": alert["fired_at"], "decision": result["decision"],
+                  "reason_code": result["reason_code"], "root_cause_service": result["root_cause_service"],
+                  "root_cause_ref": result["root_cause_ref"], "fix_target": result["fix_target"],
+                  "policy": result.get("policy", []), "citations": result["citations"], "approval": approval,
+                  "assignment": assignment, "vendor_follow_up": vendor, "summary": summary}
+        events = [("itsm_incidents.jsonl", ticket["event_id"], ticket)]
+        action = None
+        if result["decision"] in REMEDIATIONS:
+            extra = result.get("action", {})
+            action = {"kind": "remediation", "action": result["decision"],
+                      "target": {"service": result["root_cause_service"], "ref": result["root_cause_ref"],
+                                 "setting": extra.get("setting"), "restore_value": extra.get("restore_value")},
+                      "allowlist_note": self._note(result)}
+        elif vendor:
+            action = {"kind": "administrative", "action": "vendor_escalation",
+                      "target": {"service": result["root_cause_service"], "ref": vendor["provider"],
+                                 "setting": None, "restore_value": None}, "allowlist_note": None}
+        if action:
+            events.append(("ops_actions.jsonl", f"{run_id}:action",
+                           {"event_id": f"{run_id}:action", "action_id": f"ACT-{run_id[4:]}", "ticket_id": ticket_id,
+                            "trace_id": run_id, **action, "approval": approval, "recorded_at": now(),
+                            "executed": False}))
+        return events
+
+    def _finalize(self, run_id: str, result: dict, out_path: Path, approval: dict, facts: dict) -> None:
+        result = {**result, "approval": approval}
+        events = self._events(run_id, result, approval, facts)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE runs SET status='finalized', result=?, approval=?, updated_at=? WHERE run_id=?",
+                       (canonical(result), canonical(approval), now(), run_id))
+            for file, event_id, line in events:
+                db.execute("INSERT OR IGNORE INTO outbox (event_id, run_id, file, line) VALUES (?,?,?,?)",
+                           (event_id, run_id, file, json.dumps(line, default=str)))
+            db.execute("COMMIT")
+        self.replay_outbox()
+        atomic_write(out_path, json.dumps(result, indent=2) + "\n")
+
+    def replay_outbox(self) -> int:
+        with self._db() as db:
+            rows = db.execute("SELECT event_id, file, line FROM outbox WHERE delivered=0 ORDER BY rowid").fetchall()
+        for row in rows:
+            path = self.mock_dir / row["file"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            present = path.read_text(encoding="utf-8") if path.exists() else ""
+            if f'"event_id": "{row["event_id"]}"' not in present:
+                with path.open("a", encoding="utf-8", newline="\n") as handle:
+                    handle.write(row["line"] + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            with self._db() as db:
+                db.execute("UPDATE outbox SET delivered=1 WHERE event_id=?", (row["event_id"],))
+        return len(rows)

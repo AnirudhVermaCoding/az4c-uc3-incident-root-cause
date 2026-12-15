@@ -1,303 +1,166 @@
+"""Runtime, CLI and approval screen with the scripted model double and temporary out/mock folders."""
 from __future__ import annotations
 
-import copy
 import json
-import threading
 from pathlib import Path
 
 import pytest
 
-from app import dashboard
-from app.runtime import IncidentRuntime
-from offline_doubles import ExplicitOfflineModel
+import app.__main__ as cli
+from app.dashboard import create_app
+from app.data import DataPack
+from app.runtime import InputError, Runtime
+from tests.doubles import REPO, Oracle, factory
+
+S01 = {"case_id": "UC3-S01", "input": {"alert_id": "ALR-0137"}}      # rollback DEP-3037 (needs_human)
+S02 = {"case_id": "UC3-S02", "input": {"alert_id": "ALR-0143"}}      # revert CHG-7023 (needs_human)
+S04 = {"case_id": "UC3-S04", "input": {"alert_id": "ALR-0131"}}      # revert CHG-7021 (needs_human)
+S05 = {"case_id": "UC3-S05", "input": {"alert_id": "ALR-0121"}}      # IP2 escalation, ticket only
 
 
-ROOT = Path(__file__).resolve().parents[2]
+@pytest.fixture
+def rt(tmp_path: Path) -> Runtime:
+    return Runtime(REPO, out_dir=tmp_path / "out", mock_dir=tmp_path / "mock_system",
+                   llm_factory=factory(Oracle(DataPack(REPO))), echo=lambda text: None)
 
 
-def _case(case_id: str) -> dict:
-    return json.loads(
-        (ROOT / "samples" / f"{case_id}.json").read_text(encoding="utf-8")
-    )
+def lines(rt: Runtime, name: str) -> list[dict]:
+    path = rt.mock_dir / name
+    return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
 
-def _runtime(tmp_path: Path, model: ExplicitOfflineModel) -> IncidentRuntime:
-    return IncidentRuntime(
-        ROOT,
-        model=model,
-        out_dir=tmp_path / "workflow",
-        mock_dir=tmp_path / "mock_system",
-    )
+def test_plain_run_saves_result_and_mock_records_and_rerun_overwrites(rt: Runtime, tmp_path: Path):
+    out = tmp_path / "res" / "S01.json"
+    first = rt.run(S01, out)
+    result = json.loads(out.read_text())
+    assert result["decision"] == "rollback" and result["approval"] == {"required": True, "status": "not_collected"}
+    assert result["trace_id"] == first["run_id"]
+    assert (rt.out_dir / "traces" / f"{first['run_id']}.jsonl").exists()
+    ticket, action = lines(rt, "itsm_incidents.jsonl")[0], lines(rt, "ops_actions.jsonl")[0]
+    assert ticket["fix_target"] == "DEP-3037" and ticket["assignment"] == "on-call"
+    assert action["action"] == "rollback" and action["executed"] is False and action["kind"] == "remediation"
+    second = rt.run(S01, out)                                           # same path: overwritten, not refused
+    assert json.loads(out.read_text())["trace_id"] == second["run_id"]
+    assert len(lines(rt, "itsm_incidents.jsonl")) == 2
 
 
-def test_auto_approval_finalizes_proposal_and_preserves_human_gate_field(
-    tmp_path: Path,
-) -> None:
-    model = ExplicitOfflineModel()
-    runtime = _runtime(tmp_path, model)
-    result_path = tmp_path / "results" / "UC3-S01.json"
-    try:
-        result = runtime.start(_case("UC3-S01"), result_path, auto_approve=True)
-        assert result["status"] == "auto_approved"
-        assert result["decision"] == "rollback"
-        assert result["needs_human"] is True
-        assert result["approval_status"] == "auto_approved"
-        assert json.loads(result_path.read_text(encoding="utf-8"))["decision"] == "rollback"
-        assert len(list((tmp_path / "mock_system").glob("*.jsonl"))) == 2
-    finally:
-        runtime.close()
+def test_insufficient_evidence_gets_a_ticket_only(rt: Runtime, tmp_path: Path):
+    rt.run(S05, tmp_path / "S05.json")
+    ticket = lines(rt, "itsm_incidents.jsonl")[0]
+    assert ticket["assignment"].startswith("service team") and lines(rt, "ops_actions.jsonl") == []
 
 
-def test_no_human_case_finalizes_without_approval(tmp_path: Path) -> None:
-    runtime = _runtime(tmp_path, ExplicitOfflineModel())
-    result_path = tmp_path / "results" / "UC3-S03.json"
-    try:
-        result = runtime.start(_case("UC3-S03"), result_path, auto_approve=False)
-        assert result["status"] == "not_required"
-        assert result["needs_human"] is False
-        assert result["approval_status"] == "not_required"
-        assert result_path.is_file()
-    finally:
-        runtime.close()
+def test_provider_escalation_records_only_an_administrative_action(rt: Runtime, tmp_path: Path):
+    rt.run({"case_id": "P", "input": {"alert_id": "ALR-0128"}}, tmp_path / "P.json")
+    action = lines(rt, "ops_actions.jsonl")[0]
+    assert (action["kind"], action["action"]) == ("administrative", "vendor_escalation")
+    assert lines(rt, "itsm_incidents.jsonl")[0]["vendor_follow_up"]["sent"] is False
 
 
-def test_pending_s04_resumes_in_fresh_runtime_without_model_calls_and_replay_is_idempotent(
-    tmp_path: Path,
-) -> None:
-    model = ExplicitOfflineModel()
-    first = _runtime(tmp_path, model)
-    result_path = tmp_path / "results" / "UC3-S04.json"
-    try:
-        pending = first.start(_case("UC3-S04"), result_path, auto_approve=False)
-        assert pending["status"] == "pending"
-        assert pending["proposal"]["needs_human"] is True
-        assert not result_path.exists()
-        assert not list((tmp_path / "mock_system").glob("*.jsonl"))
-        calls_before_resume = len(model.calls)
-    finally:
-        first.close()
-
-    resumed = _runtime(tmp_path, model)
-    try:
-        result = resumed.approve(
-            pending["run_id"],
-            "approve",
-        )
-        assert len(model.calls) == calls_before_resume
-        assert result["status"] == "approved"
-        assert result["needs_human"] is True
-        assert result_path.is_file()
-        assert json.loads(result_path.read_text(encoding="utf-8"))["approval_status"] == "approved"
-        mock_files = sorted((tmp_path / "mock_system").glob("*.jsonl"))
-        before = {path.name: path.read_text(encoding="utf-8") for path in mock_files}
-        resumed._replay_outbox()
-        resumed._replay_outbox()
-        assert {path.name: path.read_text(encoding="utf-8") for path in mock_files} == before
-    finally:
-        resumed.close()
+def test_await_then_approve_writes_once(rt: Runtime, tmp_path: Path):
+    out = tmp_path / "S04.json"
+    status = rt.run(S04, out, mode="await")
+    assert status["status"] == "pending" and not out.exists() and not rt.mock_dir.exists()
+    pending = rt.pending()
+    assert pending[0]["proposal"]["result"]["fix_target"] == "CHG-7021"
+    assert rt.approve(status["run_id"], "approve", by="cli", reviewer="pat")["status"] == "approved"
+    result = json.loads(out.read_text())
+    assert result["approval"]["status"] == "approved" and result["approval"]["reviewer"] == "pat"
+    assert len(lines(rt, "itsm_incidents.jsonl")) == 1 and len(lines(rt, "ops_actions.jsonl")) == 1
+    assert lines(rt, "ops_actions.jsonl")[0]["target"]["restore_value"] == "300"
+    with pytest.raises(InputError, match="already finalized"):
+        rt.approve(status["run_id"], "approve")
+    assert len(lines(rt, "itsm_incidents.jsonl")) == 1
 
 
-def test_approve_rejects_noncanonical_run_id_before_creating_lock(
-    tmp_path: Path,
-) -> None:
-    runtime = _runtime(tmp_path, ExplicitOfflineModel())
-    try:
-        with pytest.raises(ValueError, match="canonical UUID"):
-            runtime.approve("../invalid", "approve")
-        assert not (runtime.out_dir / "invalid.resume.lock").exists()
-    finally:
-        runtime.close()
+def test_reject_writes_nothing_and_change_is_refused(rt: Runtime, tmp_path: Path):
+    out = tmp_path / "S02.json"
+    run_id = rt.run(S02, out, mode="await")["run_id"]
+    with pytest.raises(InputError, match="Part B"):
+        rt.approve(run_id, "change")
+    assert rt.approve(run_id, "reject")["status"] == "rejected"
+    assert not out.exists() and not rt.mock_dir.exists()
+    with pytest.raises(InputError):
+        rt.approve(run_id, "approve")
+    with pytest.raises(InputError, match="unknown run"):
+        rt.approve("run-nope", "approve")
 
 
-def test_rejection_creates_no_result_or_mock_events(tmp_path: Path) -> None:
-    model = ExplicitOfflineModel()
-    first = _runtime(tmp_path, model)
-    result_path = tmp_path / "results" / "rejected.json"
-    try:
-        pending = first.start(_case("UC3-S04"), result_path, auto_approve=False)
-    finally:
-        first.close()
-
-    resumed = _runtime(tmp_path, model)
-    try:
-        result = resumed.approve(
-            pending["run_id"],
-            "reject",
-            expected_hash=pending["proposal_hash"],
-        )
-        assert result == {"run_id": pending["run_id"], "status": "rejected"}
-        assert not result_path.exists()
-        assert not list((tmp_path / "mock_system").glob("*.jsonl"))
-    finally:
-        resumed.close()
+def test_crash_between_outbox_and_jsonl_replays_once(rt: Runtime, tmp_path: Path, monkeypatch):
+    def crash(self):
+        raise RuntimeError("power cut")
+    monkeypatch.setattr(Runtime, "replay_outbox", crash)
+    with pytest.raises(RuntimeError):
+        rt.run(S01, tmp_path / "S01.json")
+    monkeypatch.undo()
+    assert not rt.mock_dir.exists()
+    again = Runtime(REPO, out_dir=rt.out_dir, mock_dir=rt.mock_dir, llm_factory=rt.llm_factory, echo=rt.echo)
+    assert len(lines(again, "itsm_incidents.jsonl")) == 1 and len(lines(again, "ops_actions.jsonl")) == 1
+    assert again.replay_outbox() == 0
+    assert not (tmp_path / "S01.json").exists()                     # startup never re-creates result files
 
 
-def test_stale_and_concurrent_approvals_cannot_resume_same_revision(
-    tmp_path: Path,
-) -> None:
-    model = ExplicitOfflineModel()
-    setup = _runtime(tmp_path, model)
-    result_path = tmp_path / "results" / "concurrent.json"
-    try:
-        pending = setup.start(_case("UC3-S04"), result_path, auto_approve=False)
-    finally:
-        setup.close()
-
-    stale = _runtime(tmp_path, model)
-    try:
-        with pytest.raises(ValueError, match="Stale"):
-            stale.approve(
-                pending["run_id"], "approve", expected_hash="stale-revision"
-            )
-    finally:
-        stale.close()
-
-    runtimes = [_runtime(tmp_path, model), _runtime(tmp_path, model)]
-    barrier = threading.Barrier(2)
-    outcomes: list[str] = []
-
-    def resume(runtime: IncidentRuntime) -> None:
-        barrier.wait()
-        try:
-            runtime.approve(
-                pending["run_id"],
-                "approve",
-                expected_hash=pending["proposal_hash"],
-            )
-            outcomes.append("approved")
-        except ValueError:
-            outcomes.append("rejected")
-
-    threads = [
-        threading.Thread(target=resume, args=(runtime,)) for runtime in runtimes
-    ]
-    try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=20)
-        assert all(not thread.is_alive() for thread in threads)
-        assert sorted(outcomes) == ["approved", "rejected"]
-        assert result_path.is_file()
-        assert all(
-            len(path.read_text(encoding="utf-8").splitlines()) == 1
-            for path in (tmp_path / "mock_system").glob("*.jsonl")
-        )
-    finally:
-        for runtime in runtimes:
-            runtime.close()
+def test_dashboard_requires_json_and_current_hash(rt: Runtime, tmp_path: Path):
+    run_id = rt.run(S04, tmp_path / "S04.json", mode="await")["run_id"]
+    client = create_app(rt).test_client()
+    assert "Brightcart incident approvals" in client.get("/").get_data(as_text=True)
+    item = client.get("/api/pending").get_json()[0]
+    url = f"/api/runs/{run_id}/decision"
+    assert client.post(url, data={"action": "approve"}).status_code == 415
+    assert client.post(url, json={"action": "approve", "proposal_hash": "0" * 64}).status_code == 409
+    ok = client.post(url, json={"action": "approve", "proposal_hash": item["proposal_hash"], "reviewer": "sam"})
+    assert ok.status_code == 200 and (tmp_path / "S04.json").exists()
+    assert client.get("/api/recent").get_json()[0]["approval"]["by"] == "screen"
+    assert client.post(url, json={"action": "approve", "proposal_hash": item["proposal_hash"]}).status_code == 409
 
 
-def test_dashboard_change_refreshes_revision_before_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    model = ExplicitOfflineModel()
-    runtime = _runtime(tmp_path, model)
-    result_path = tmp_path / "results" / "dashboard-change.json"
-    try:
-        pending = runtime.start(_case("UC3-S04"), result_path, auto_approve=False)
-        assert pending["status"] == "pending"
-        assert not result_path.exists()
-        assert not list((tmp_path / "mock_system").glob("*.jsonl"))
+# ---------------- CLI ----------------
 
-        original = pending["proposal"]
-        required_resource = {
-            "restart": "memory",
-            "scale_up": "load",
-        }.get(original["decision"])
-        removable = next(
-            (
-                item
-                for item in original["timeline"]
-                if item.get("type") != "alert"
-                and item.get("ref") != original.get("root_cause_ref")
-                and item.get("type") != required_resource
-            ),
-            None,
-        )
-        changed = copy.deepcopy(original)
-        if removable is not None:
-            changed["timeline"].remove(removable)
-        else:
-            changed["timeline"].append(copy.deepcopy(changed["timeline"][-1]))
-    finally:
-        runtime.close()
-
-    monkeypatch.setattr(
-        dashboard,
-        "IncidentRuntime",
-        lambda _: _runtime(tmp_path, model),
-    )
-    client = dashboard.create_app(ROOT).test_client()
-    response = client.post(
-        f"/api/runs/{pending['run_id']}/decision",
-        json={
-            "action": "change",
-            "change": changed,
-            "proposal_hash": pending["proposal_hash"],
-        },
-    )
-    assert response.status_code == 200
-    revision = response.get_json()
-    assert revision["status"] == "pending"
-    assert revision["proposal"] == changed
-    assert revision["proposal_hash"] != pending["proposal_hash"]
-    assert not result_path.exists()
-    assert not list((tmp_path / "mock_system").glob("*.jsonl"))
-
-    stale = client.post(
-        f"/api/runs/{pending['run_id']}/decision",
-        json={"action": "approve", "proposal_hash": pending["proposal_hash"]},
-    )
-    assert stale.status_code == 409
-    assert not result_path.exists()
-    assert not list((tmp_path / "mock_system").glob("*.jsonl"))
-
-    approved = client.post(
-        f"/api/runs/{pending['run_id']}/decision",
-        json={"action": "approve", "proposal_hash": revision["proposal_hash"]},
-    )
-    assert approved.status_code == 200
-    assert approved.get_json()["status"] == "approved"
-    assert result_path.is_file()
-    mock_files = list((tmp_path / "mock_system").glob("*.jsonl"))
-    assert len(mock_files) == 2
-    assert all(
-        len(path.read_text(encoding="utf-8").splitlines()) == 1
-        for path in mock_files
-    )
+@pytest.fixture
+def cli_env(rt: Runtime, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    monkeypatch.setattr(cli, "runtime", lambda: rt)
+    monkeypatch.setattr(cli, "resolve_models", lambda: {})
+    monkeypatch.setattr(cli, "CODE_DIR", tmp_path / "code")
+    return tmp_path
 
 
-def test_existing_and_protected_output_paths_are_rejected(tmp_path: Path) -> None:
-    runtime = _runtime(tmp_path, ExplicitOfflineModel())
-    existing = tmp_path / "existing.json"
-    existing.write_text("starter input", encoding="utf-8")
-    try:
-        with pytest.raises(FileExistsError, match="overwrite"):
-            runtime.start(_case("UC3-S03"), existing, auto_approve=True)
-        with pytest.raises(ValueError, match="reserved for runtime state"):
-            runtime.start(
-                _case("UC3-S03"),
-                ROOT / "code" / "out" / "workflow.sqlite",
-                auto_approve=True,
-            )
-        for protected in (
-            runtime.db_path,
-            runtime.db_path.with_name("workflow.sqlite-wal"),
-            runtime.db_path.with_name("workflow.sqlite-shm"),
-            runtime.db_path.with_name("workflow.sqlite-journal"),
-            runtime.out_dir / "outbox-replay.lock",
-            runtime.out_dir / "runs" / "example.json",
-            ROOT / "code" / "out" / "workflow.sqlite-wal",
-            ROOT / "code" / "out" / "workflow.sqlite-shm",
-            ROOT / "code" / "out" / "workflow.sqlite-journal",
-            ROOT / "code" / "out" / "outbox-replay.lock",
-            ROOT / "code" / "out" / "runs" / "example.json",
-        ):
-            with pytest.raises(ValueError, match="reserved for runtime state"):
-                runtime._validate_output_path(protected)
-        assert runtime._validate_output_path(
-            ROOT / "code" / "out" / "UC3-S01.json"
-        ) == (ROOT / "code" / "out" / "UC3-S01.json").resolve()
-    finally:
-        runtime.close()
+def test_eval_scores_failed_cases_zero_and_writes_score_json(cli_env: Path, capsys):
+    cases, expected = cli_env / "code" / "tests" / "cases", cli_env / "code" / "tests" / "expected"
+    cases.mkdir(parents=True), expected.mkdir(parents=True)
+    for name in ("UC3-S01", "UC3-S05"):
+        (cases / f"{name}.json").write_text((REPO / "samples" / f"{name}.json").read_text())
+        (expected / f"{name}.json").write_text((REPO / "samples" / "expected" / f"{name}.json").read_text())
+    (cases / "BAD.json").write_text(json.dumps({"case_id": "BAD", "input": {"alert_id": "ALR-0000"}}))
+    (expected / "BAD.json").write_text(json.dumps({"decision": "escalate"}))
+    assert cli.main(["eval", "--cases", str(cases)]) == 0
+    score = json.loads((cli_env / "code" / "tests" / "score.json").read_text())
+    assert score["per_case"] == {"BAD": 0.0, "UC3-S01": 1.0, "UC3-S05": 1.0} and score["score"] == 66.7
+    assert score["decision_path"] == {"BAD": "run failed", "UC3-S01": "verified evidence",
+                                      "UC3-S05": "IP2 coverage stop"}
+    assert score["decision_paths"] == {"IP2 coverage stop": 1, "run failed": 1, "verified evidence": 1}
+    assert "run failed" in capsys.readouterr().err
+
+
+def test_cli_exit_codes(cli_env: Path, monkeypatch):
+    bad = cli_env / "bad.json"
+    bad.write_text("{not json")
+    assert cli.main(["run", "--case", str(bad), "--out", str(cli_env / "x.json")]) == 2
+    unknown = cli_env / "unknown.json"
+    unknown.write_text(json.dumps({"case_id": "X", "input": {"alert_id": "ALR-0000"}}))
+    assert cli.main(["run", "--case", str(unknown), "--out", str(cli_env / "x.json")]) == 2
+    assert cli.main(["approve", "run-missing", "--action", "approve"]) == 2
+    case = cli_env / "s01.json"
+    case.write_text(json.dumps(S01))
+    assert cli.main(["run", "--case", str(case), "--out", str(cli_env / "s01-out.json"), "--auto-approve"]) == 0
+    assert json.loads((cli_env / "s01-out.json").read_text())["approval"]["status"] == "auto_approved"
+
+
+def test_missing_key_fails_before_any_work(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    for var in ("GROQ_API_KEY", "GEMINI_API_KEY", "ORCHESTRATOR_MODEL", "SPECIALIST_MODEL", "FALLBACK_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    case = tmp_path / "s01.json"
+    case.write_text(json.dumps(S01))
+    assert cli.main(["run", "--case", str(case), "--out", str(tmp_path / "o.json")]) == 2
+    assert not (tmp_path / "o.json").exists()

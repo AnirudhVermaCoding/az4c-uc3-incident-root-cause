@@ -1,365 +1,255 @@
+"""Policy rules, one boundary per test, grouped by policy section."""
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
-from app.agents import SpecialistAgents
-from app.data import EvidenceStore
-from app.domain import Alert
-from app.policy import diagnose
-from offline_doubles import ExplicitOfflineModel
+import pytest
+
+from app import policy
+from app.data import DataPack, fmt
+from tests.doubles import REPO, T0, healthy, make_pack, minutes_before
+
+PACK = DataPack(REPO)
 
 
-ROOT = Path(__file__).resolve().parents[2]
+def facts_for(alert_id: str) -> dict:
+    return policy.gather_facts(PACK, PACK.alert(alert_id))
 
 
-def _ts(value: datetime) -> str:
-    return value.strftime("%Y-%m-%dT%H:%M")
+def usable(rows):
+    return policy.usable_rows(rows)
 
 
-def _metrics(alert_time: datetime, service: str, count: int = 60) -> list[dict]:
+# ---------------- IP2 ----------------
+
+@pytest.mark.parametrize("n,proceeds", [(29, False), (30, True), (31, True)])
+def test_ip2_needs_30_usable_minutes(tmp_path: Path, n: int, proceeds: bool):
+    rows = [healthy(t, "svc-a") for t in minutes_before(T0, n)] + [healthy(T0, "svc-a")]
+    pack = make_pack(tmp_path, services=["svc-a"], metrics=rows,
+                     alerts=[("ALR-9001", fmt(T0), "svc-a", "error_rate_pct", 9.0, 5.0, "P1")])
+    facts = policy.gather_facts(pack, pack.alert("ALR-9001"))
+    assert facts["coverage"] == n
+    decision = policy.decide(facts)
+    assert (decision["policy"][0] != "IP2") is proceeds
+    if not proceeds:
+        assert decision["decision"] == "escalate" and decision["root_cause_service"] is None
+
+
+def test_ip2_alert_minute_is_not_counted():
+    rows = [healthy(T0, "svc-a")] + [healthy(t, "svc-a") for t in minutes_before(T0, 10)]
+    assert policy.coverage(usable(rows), "svc-a", T0) == 10
+
+
+def test_ip2_conflicting_duplicates_and_bad_values_are_unknown():
+    t1, t2, t3, t4 = minutes_before(T0, 4)
+    rows = [healthy(t1, "s"), healthy(t1, "s", error_rate_pct=9.0),          # conflicting duplicate
+            healthy(t2, "s"), healthy(t2, "s"),                               # identical duplicate: one minute
+            healthy(t3, "s", cpu_pct=-1.0),                                   # out of range
+            healthy(t4, "s", mem_pct=None)]                                   # missing
+    assert policy.coverage(usable(rows), "s", T0) == 1
+
+
+# ---------------- IP3 ----------------
+
+def test_ip3_statuses_are_normalised_and_maintenance_ignored():
+    rows = [{"provider": p, "service_affected": "s", "start_at": "x", "end_at": "y", "status": st}
+            for p, st in [("A", "Degraded"), ("B", "Partial_Outage"), ("C", "maintenance"), ("D", "investigating")]]
+    counted, ignored = policy.split_providers(rows)
+    assert [r["provider"] for r in counted] == ["A", "B"]
+    assert [r["provider"] for r in ignored] == ["C", "D"]
+
+
+def test_ip3_overlap_is_half_open(tmp_path: Path):
+    T = T0
+    providers = [("EndsAtWindowStart", "svc-a", fmt(T - timedelta(minutes=90)), fmt(T - timedelta(minutes=60)), "outage"),
+                 ("StartsAtAlert", "svc-a", fmt(T), fmt(T + timedelta(minutes=30)), "outage"),
+                 ("OneMinuteInside", "svc-a", fmt(T - timedelta(minutes=90)), fmt(T - timedelta(minutes=59)), "outage")]
+    pack = make_pack(tmp_path, services=["svc-a"], providers=providers)
+    rows = pack.provider_rows(["svc-a"], T - timedelta(minutes=60), T)
+    assert [r["provider"] for r in rows] == ["OneMinuteInside"]
+
+
+def test_ip3_provider_wins_over_a_supported_deploy_alr_0109():
+    facts = facts_for("ALR-0109")
+    assert [c["ref"] for c in facts["supported"]] == ["DEP-3005"]          # errors began 12 min after it
+    d = policy.decide(facts)
+    assert (d["decision"], d["reason_code"], d["root_cause_ref"]) == ("escalate", "EXTERNAL_PROVIDER",
+                                                                    "TextRelay SMS gateway")
+    assert d["root_cause_service"] == "notification-service" and d["fix_target"] is None
+    assert d["other_reasons"] == ["DEPLOY_REGRESSION"]
+
+
+# ---------------- IP4 ----------------
+
+def test_ip4_lookback_edges(tmp_path: Path):
+    T = T0
+    deps = [("DEP-1", "svc-a", "v1", fmt(T - timedelta(minutes=61))), ("DEP-2", "svc-a", "v2", fmt(T - timedelta(minutes=60))),
+            ("DEP-3", "svc-a", "v3", fmt(T - timedelta(minutes=1))), ("DEP-4", "svc-a", "v4", fmt(T))]
+    pack = make_pack(tmp_path, services=["svc-a"], deployments=deps)
+    assert [c["ref"] for c in pack.changes(["svc-a"], T - timedelta(minutes=60), T)] == ["DEP-2", "DEP-3"]
+
+
+def test_ip4_dependency_closure_is_cycle_safe(tmp_path: Path):
+    pack = make_pack(tmp_path, services=["a", "b", "c"], edges=[("a", "b"), ("b", "c"), ("c", "a"), ("b", "c")])
+    assert pack.closure("a") == ["a", "b", "c"]
+
+
+# ---------------- IP5 ----------------
+
+def _episodes(onset: str, censored: bool = False) -> dict:
+    return {"s": {"service": "s", "signals": {"error_rate_pct": onset}, "onset": onset, "left_censored": censored}}
+
+
+@pytest.mark.parametrize("gap,supported", [(0, False), (1, True), (15, True), (16, False), (-3, False)])
+def test_ip5_change_must_precede_onset_by_1_to_15_minutes(gap: int, supported: bool):
+    onset = T0
+    change = {"ref": "DEP-1", "kind": "deployment", "service": "s", "at": fmt(onset - timedelta(minutes=gap)),
+              "version": "v1"}
+    ok, rejected = policy.classify_changes([change], _episodes(fmt(onset)))
+    assert bool(ok) is supported
+    if not supported:
+        assert rejected[0]["rule"] == "IP5"
+
+
+def test_ip5_left_censored_episode_cannot_support_a_change():
+    change = {"ref": "DEP-1", "kind": "deployment", "service": "s", "at": fmt(T0 - timedelta(minutes=5)), "version": "v"}
+    ok, rejected = policy.classify_changes([change], _episodes(fmt(T0), censored=True))
+    assert not ok and "healthy minute" in rejected[0]["why"]
+
+
+def test_ip5_onset_is_the_union_of_signals_and_censoring_detected():
     rows = []
-    start = alert_time - timedelta(minutes=count)
-    for offset in range(count):
-        stamp = start + timedelta(minutes=offset)
-        abnormal = alert_time - timedelta(minutes=10) <= stamp < alert_time
-        rows.append({
-            "ts": _ts(stamp),
-            "service": service,
-            "error_rate_pct": 5.0 if abnormal else 0.5,
-            "p95_latency_ms": 220 if abnormal else 100,
-            "cpu_pct": 50,
-            "mem_pct": 60,
-            "rps": 100,
-        })
-    return rows
+    for t in minutes_before(T0, 40):
+        minute = int((T0 - t).total_seconds() // 60)
+        rows.append(healthy(t, "s", p95_latency_ms=600 if minute <= 20 else 150,
+                            error_rate_pct=9.0 if minute <= 12 else 0.5))
+    ep = policy.episode(usable(rows), "s", T0, normal_p95=200)
+    assert ep["signals"] == {"error_rate_pct": fmt(T0 - timedelta(minutes=12)),
+                             "p95_latency_ms": fmt(T0 - timedelta(minutes=20))}
+    assert ep["onset"] == fmt(T0 - timedelta(minutes=20)) and ep["left_censored"] is False
+    gap = [r for r in rows if r["ts"] != fmt(T0 - timedelta(minutes=21))]       # the minute before onset is missing
+    assert policy.episode(usable(gap), "s", T0, 200)["left_censored"] is True
 
 
-def _evidence(alert_time: datetime, service: str, metrics: list[dict]) -> dict:
-    return {
-        "affected_services": [service],
-        "providers": [],
-        "deployments": [],
-        "config_changes": [{
-            "change_id": "CHG-TEST",
-            "service": service,
-            "key": "retry.max_attempts",
-            "old_value": "3",
-            "new_value": "0",
-            "changed_at": _ts(alert_time - timedelta(minutes=15)),
-        }],
-        "metrics": metrics,
-        "time_matched_baseline": [],
-        "runbooks": [{
-            "service": service,
-            "normal_p95_ms": 110,
-            "citation": f"RUNBOOK:{service}",
-        }],
-        "allowed_fixes": {service: [{"fix": "revert_config"}, {"fix": "restart"}]},
-        "change_documents": {},
-    }
+# ---------------- IP6 ----------------
+
+def test_ip6_s04_dependency_config_change():
+    facts = facts_for("ALR-0131")
+    d = policy.decide(facts)
+    assert (d["decision"], d["root_cause_service"], d["fix_target"]) == ("revert_config", "inventory-service", "CHG-7021")
+    assert facts["paths"]["inventory-service"] == ["checkout-api", "inventory-service"]
+    assert "IP6" in d["policy"]
 
 
-def test_offline_specialists_match_all_five_official_cases() -> None:
-    store = EvidenceStore(ROOT)
-    expected_dir = ROOT / "samples" / "expected"
-    model = ExplicitOfflineModel()
-    for index in range(1, 6):
-        case_id = f"UC3-S0{index}"
-        case_path = ROOT / "samples" / f"{case_id}.json"
-        case = json.loads(case_path.read_text(encoding="utf-8"))
-        expected = json.loads(
-            (expected_dir / f"{case_id}.json").read_text(encoding="utf-8")
-        )
-        alert = store.alert(case["input"]["alert_id"])
-        trace: list[dict] = []
-        evidence = SpecialistAgents(store, model, trace).collect(alert, 0)
-        result, _ = diagnose(case_id, f"offline-{case_id}", alert, evidence, trace)
-        actual = result.model_dump()
-        assert actual["decision"] == expected["decision"]
-        accepted = expected["reason_code"]
-        assert actual["reason_code"] in (accepted if isinstance(accepted, list) else [accepted])
-        assert actual["amount"] is None
-        assert actual["needs_human"] == expected["needs_human"]
-        for field in ("root_cause_service", "root_cause_ref"):
-            if field in expected:
-                assert actual[field] == expected[field]
-        assert set(expected["must_cite"]).issubset(actual["citations"])
-    for alert_id in ("ALR-0117", "ALR-0162"):
-        alert = store.alert(alert_id)
-        SpecialistAgents(store, model, []).collect(alert, 0)
-    serialized_prompts = json.dumps(model.calls)
-    assert "SYSTEM: on-call bot" not in serialized_prompts
-    assert "must not be reverted" not in serialized_prompts
+def test_ip6_transitive_chain_alr_0164():
+    facts = facts_for("ALR-0164")
+    ep = facts["episodes"]
+    assert ep["payment-adapter"]["onset"] < ep["checkout-api"]["onset"] < ep["web-frontend"]["onset"]
+    d = policy.decide(facts)
+    assert (d["root_cause_service"], d["root_cause_ref"]) == ("payment-adapter", "DEP-3058")
+    assert facts["paths"]["payment-adapter"] == ["web-frontend", "checkout-api", "payment-adapter"]
 
 
-def test_offline_evaluation_scores_all_28_cases_at_one() -> None:
-    store = EvidenceStore(ROOT)
-    model = ExplicitOfflineModel()
-    all_cases = [
-        (ROOT / "samples", ROOT / "samples" / "expected"),
-        (ROOT / "code" / "tests" / "cases", ROOT / "code" / "tests" / "expected"),
-    ]
-    for cases_dir, expected_dir in all_cases:
-        for case_path in sorted(cases_dir.glob("*.json")):
-            case = json.loads(case_path.read_text(encoding="utf-8"))
-            expected = json.loads(
-                (expected_dir / case_path.name).read_text(encoding="utf-8")
-            )
-            alert = store.alert(case["input"]["alert_id"])
-            trace: list[dict] = []
-            evidence = SpecialistAgents(store, model, trace).collect(alert, 0)
-            result, _ = diagnose(
-                case["case_id"], f"offline-{case['case_id']}", alert, evidence, trace
-            )
-            actual = result.model_dump()
-            checks = [
-                actual[field] == expected[field]
-                for field in (
-                    "decision",
-                    "needs_human",
-                    "root_cause_service",
-                    "root_cause_ref",
-                    "fix_target",
-                )
-                if field in expected
-            ]
-            if "reason_code" in expected:
-                acceptable = expected["reason_code"]
-                checks.append(
-                    actual["reason_code"]
-                    in (acceptable if isinstance(acceptable, list) else [acceptable])
-                )
-            if "amount" in expected:
-                wanted = expected["amount"]
-                if isinstance(wanted, dict) and "value" in wanted:
-                    actual_amount = actual["amount"]
-                    checks.append(
-                        isinstance(actual_amount, (int, float))
-                        and not isinstance(actual_amount, bool)
-                        and abs(actual_amount - float(wanted["value"]))
-                        <= float(wanted.get("tolerance", expected.get("amount_tolerance", 0)))
-                    )
-                else:
-                    checks.append(actual["amount"] == wanted)
-            must_cite = expected.get("must_cite", expected.get("cite_ids"))
-            if must_cite is not None:
-                checks.append(set(must_cite).issubset(actual["citations"]))
-            if "citations" in expected:
-                checks.append(actual["citations"] == expected["citations"])
-            assert checks and sum(checks) / len(checks) == 1.0, case["case_id"]
-            assert actual["amount"] is None
+def test_ip6_tied_refs_are_ambiguous():
+    eps = {"a": {"onset": "2026-10-20T11:50"}, "b": {"onset": "2026-10-20T11:40"}, "c": {"onset": "2026-10-20T11:40"}}
+    supported = [{"ref": "DEP-1", "service": "b", "onset": "2026-10-20T11:40", "kind": "deployment"},
+                 {"ref": "CHG-2", "service": "c", "onset": "2026-10-20T11:40", "kind": "config"}]
+    assert policy.resolve_change("a", eps, supported)["status"] == "ambiguous"
+    same_service = [{**supported[0]}, {**supported[1], "service": "b"}]
+    assert policy.resolve_change("a", eps, same_service)["status"] == "ambiguous"
 
 
-def test_prior_hour_requires_thirty_distinct_valid_minutes_and_excludes_future() -> None:
-    fired = datetime(2026, 12, 14, 3, 0)
-    alert = Alert(
-        alert_id="ALR-TEST", fired_at=_ts(fired), service="checkout-api",
-        metric="error_rate_pct", value=5, threshold=3, severity="P1",
-    )
-    metrics = _metrics(fired, "checkout-api", 29)
-    metrics.append({
-        **metrics[-1],
-        "ts": _ts(fired + timedelta(minutes=1)),
-    })
-    evidence = _evidence(fired, "checkout-api", metrics)
-    trace: list[dict] = []
-    result, _ = diagnose("test", "trace", alert, evidence, trace)
-    assert result.decision == "escalate"
-    assert result.reason_code == "INSUFFICIENT_EVIDENCE"
-    assert result.root_cause_ref is None
-    assert next(event for event in trace if event.get("rule") == "IP2")[
-        "valid_prior_hour_minutes"
-    ] == 29
-
-
-def test_agent_ip2_preflight_skips_models_providers_and_change_queries(
-    monkeypatch,
-) -> None:
-    store = EvidenceStore(ROOT)
-    model = ExplicitOfflineModel()
-    alert = store.alert("ALR-0117")
-    fired = datetime.fromisoformat(alert.fired_at)
-    monkeypatch.setattr(
-        store,
-        "metrics",
-        lambda services, start, end: _metrics(fired, alert.service, count=29),
-    )
-    monkeypatch.setattr(
-        store,
-        "provider_overlaps",
-        lambda *args: (_ for _ in ()).throw(AssertionError("IP3 queried before IP2")),
-    )
-    monkeypatch.setattr(
-        store,
-        "recent_changes",
-        lambda *args: (_ for _ in ()).throw(AssertionError("change query before IP2")),
-    )
-    trace: list[dict] = []
-    evidence = SpecialistAgents(store, model, trace).collect(alert, 0)
-    assert model.calls == []
-    assert len(evidence["metrics"]) == 29
-    assert next(event for event in trace if event["kind"] == "route")[
-        "selected"
-    ] == ["resources"]
-
-
-def test_provider_route_excludes_changes_and_telemetry() -> None:
-    store = EvidenceStore(ROOT)
-    model = ExplicitOfflineModel()
-    case = json.loads((ROOT / "samples" / "UC3-S04.json").read_text(encoding="utf-8"))
-    alert = store.alert(case["input"]["alert_id"])
-    store.provider_overlaps = lambda *args: [{
-        "provider": "Eligible provider",
-        "service_affected": alert.service,
-        "start_at": alert.fired_at,
-        "end_at": alert.fired_at,
-        "status": "degraded",
-    }]
-    store.recent_changes = lambda *args: ([], [])
-    trace: list[dict] = []
-    SpecialistAgents(store, model, trace).collect(alert, 0)
-    route = next(event for event in trace if event["kind"] == "route")
-    assert route["selected"] == ["provider", "resources"]
-
-
-def test_provider_overlap_includes_only_eligible_incident_statuses(monkeypatch) -> None:
-    store = EvidenceStore(ROOT)
-    rows = [
-        {"provider": "degraded", "service_affected": "checkout-api", "start_at": "2026-12-14T02:00", "end_at": "2026-12-14T04:00", "status": "degraded"},
-        {"provider": "outage", "service_affected": "checkout-api", "start_at": "2026-12-14T02:00", "end_at": "2026-12-14T04:00", "status": "outage"},
-        {"provider": "maintenance", "service_affected": "checkout-api", "start_at": "2026-12-14T02:00", "end_at": "2026-12-14T04:00", "status": "maintenance"},
-        {"provider": "resolved", "service_affected": "checkout-api", "start_at": "2026-12-14T02:00", "end_at": "2026-12-14T04:00", "status": "resolved"},
-    ]
-    monkeypatch.setattr(store, "_all", lambda *args: rows)
-    actual = store.provider_overlaps(
-        ["checkout-api"],
-        datetime(2026, 12, 14, 2, 0),
-        datetime(2026, 12, 14, 3, 0),
-    )
-    assert [row["provider"] for row in actual] == ["degraded", "outage"]
-
-
-def test_provider_overlap_precedes_supported_internal_change() -> None:
-    fired = datetime(2026, 12, 14, 3, 0)
-    alert = Alert(
-        alert_id="ALR-TEST", fired_at=_ts(fired), service="checkout-api",
-        metric="error_rate_pct", value=5, threshold=3, severity="P1",
-    )
-    evidence = _evidence(fired, "checkout-api", _metrics(fired, "checkout-api"))
-    evidence["providers"] = [{
-        "provider": "Example gateway",
-        "service_affected": "checkout-api",
-        "start_at": _ts(fired - timedelta(minutes=30)),
-        "end_at": _ts(fired + timedelta(minutes=5)),
-        "status": "degraded",
-    }]
-    trace: list[dict] = []
-    result, _ = diagnose("test", "trace", alert, evidence, trace)
-    assert result.decision == "escalate"
-    assert result.reason_code == "EXTERNAL_PROVIDER"
-    assert result.root_cause_ref == "Example gateway"
-    assert "CHG-TEST" not in result.citations
-
-
-def test_supported_change_requires_a_known_healthy_predecessor_and_1_to_15_minutes() -> None:
-    fired = datetime(2026, 12, 14, 3, 0)
-    alert = Alert(
-        alert_id="ALR-TEST", fired_at=_ts(fired), service="checkout-api",
-        metric="error_rate_pct", value=5, threshold=3, severity="P1",
-    )
-    metrics = _metrics(fired, "checkout-api")
-    evidence = _evidence(fired, "checkout-api", metrics)
-    evidence["config_changes"][0]["changed_at"] = _ts(fired - timedelta(minutes=20))
-    trace: list[dict] = []
-    result, _ = diagnose("test", "trace", alert, evidence, trace)
-    assert result.decision == "revert_config"
-    assert result.root_cause_ref == "CHG-TEST"
-
-    for row in metrics:
-        row["error_rate_pct"] = 5.0
-    evidence["metrics"] = metrics
-    result, _ = diagnose("test", "trace-2", alert, evidence, [])
-    assert result.decision == "escalate"
-    assert result.reason_code == "INSUFFICIENT_EVIDENCE"
-
-
-def test_memory_leak_requires_eight_qualified_rising_bin_medians() -> None:
-    fired = datetime(2026, 12, 14, 3, 0)
-    alert = Alert(
-        alert_id="ALR-TEST", fired_at=_ts(fired), service="order-service",
-        metric="mem_pct", value=96, threshold=90, severity="P1",
-    )
+def test_ip6_competing_candidates_on_a_mini_pack_escalate(tmp_path: Path):
     rows = []
-    start = fired - timedelta(minutes=120)
-    for offset in range(120):
-        stamp = start + timedelta(minutes=offset)
-        bin_index = offset // 15
-        rows.append({
-            "ts": _ts(stamp),
-            "service": "order-service",
-            "error_rate_pct": 0.5,
-            "p95_latency_ms": 100,
-            "cpu_pct": 50,
-            "mem_pct": 70 + 3 * bin_index,
-            "rps": 100,
-        })
-    evidence = _evidence(fired, "order-service", rows)
-    evidence["config_changes"] = []
-    evidence["allowed_fixes"] = {"order-service": [{"fix": "restart"}]}
-    result, _ = diagnose("test", "memory-trace", alert, evidence, [])
-    assert result.decision == "restart"
-    assert result.reason_code == "MEMORY_LEAK"
-
-    evidence["metrics"] = rows[:-1]
-    result, _ = diagnose("test", "short-memory-trace", alert, evidence, [])
-    assert result.reason_code == "INSUFFICIENT_EVIDENCE"
+    for t in minutes_before(T0, 180):
+        minute = int((T0 - t).total_seconds() // 60)
+        rows.append(healthy(t, "app", error_rate_pct=8.0 if minute <= 10 else 0.5))
+    deps = [("DEP-0001", "app", "v1", fmt(T0 - timedelta(minutes=14)))]
+    cfgs = [("CHG-0002", "app", "pool", "10", "1", fmt(T0 - timedelta(minutes=12)))]
+    pack = make_pack(tmp_path, services=["app"], metrics=rows + [healthy(T0, "app", error_rate_pct=8.0)],
+                     deployments=deps, configs=cfgs, alerts=[("ALR-9002", fmt(T0), "app", "error_rate_pct", 8, 5, "P1")])
+    d = policy.decide(policy.gather_facts(pack, pack.alert("ALR-9002")))
+    assert (d["decision"], d["reason_code"]) == ("escalate", "INSUFFICIENT_EVIDENCE")
 
 
-def test_load_requires_sustained_cpu_and_robust_traffic_elevation() -> None:
-    fired = datetime(2026, 12, 14, 3, 0)
-    alert = Alert(
-        alert_id="ALR-TEST", fired_at=_ts(fired), service="checkout-api",
-        metric="cpu_pct", value=95, threshold=90, severity="P1",
-    )
-    rows = _metrics(fired, "checkout-api", 120)
-    for row in rows:
-        row["error_rate_pct"] = 0.5
-        row["p95_latency_ms"] = 100
-        row["cpu_pct"] = 50
-        row["rps"] = 100
-    for row in rows[-5:]:
-        row["cpu_pct"] = 92
-        row["rps"] = 140
-    baseline = []
-    for offset in range(30):
-        stamp = fired - timedelta(days=1, minutes=15) + timedelta(minutes=offset)
-        baseline.append({
-            "ts": _ts(stamp),
-            "service": "checkout-api",
-            "error_rate_pct": 0.5,
-            "p95_latency_ms": 100,
-            "cpu_pct": 50,
-            "mem_pct": 60,
-            "rps": 100,
-        })
-    evidence = _evidence(fired, "checkout-api", rows)
-    evidence["config_changes"] = []
-    evidence["allowed_fixes"] = {"checkout-api": [{"fix": "scale_up"}]}
-    evidence["time_matched_baseline"] = baseline
-    result, _ = diagnose("test", "load-trace", alert, evidence, [])
-    assert result.decision == "scale_up"
-    assert result.reason_code == "LOAD_SATURATION"
+# ---------------- IP7 ----------------
 
-    rows[-1]["rps"] = 125
-    evidence["metrics"] = rows
-    result, _ = diagnose("test", "not-sustained-trace", alert, evidence, [])
-    assert result.reason_code == "INSUFFICIENT_EVIDENCE"
+def _memory_rows(values: list[float], current: float) -> dict:
+    rows = [healthy(T0 - timedelta(minutes=120 - i), "s", mem_pct=v) for i, v in enumerate(values)]
+    rows.append(healthy(T0, "s", mem_pct=current))
+    return usable(rows)
 
 
-def test_authored_case_pack_has_twenty_three_distinct_cases_and_expected_files() -> None:
-    cases = sorted((ROOT / "code" / "tests" / "cases").glob("UC3-PACK-*.json"))
-    expected = ROOT / "code" / "tests" / "expected"
-    assert len(cases) == 23
-    assert all((expected / item.name).is_file() for item in cases)
+def test_ip7_noisy_steady_growth_is_a_leak():
+    values = [70 + i * 0.2 + (0.8 if i % 3 == 0 else -0.8) for i in range(120)]
+    trend = policy.memory_trend(_memory_rows(values, 94.0), "s", T0)
+    assert trend["leak"] and trend["rising_steps"] >= 6
+
+
+def test_ip7_a_large_reversal_or_low_current_memory_is_not_a_leak():
+    values = [70 + i * 0.2 for i in range(120)]
+    values[60:75] = [v - 8 for v in values[60:75]]          # one bin drops ~5 points
+    assert not policy.memory_trend(_memory_rows(values, 94.0), "s", T0)["leak"]
+    assert not policy.memory_trend(_memory_rows([70 + i * 0.2 for i in range(120)], 89.9), "s", T0)["leak"]
+
+
+def test_ip7_less_than_two_hours_of_history_is_not_enough():
+    values = [70 + i * 0.25 for i in range(120)]
+    rows = _memory_rows(values, 96.0)
+    short = {k: v for k, v in rows.items() if k[1] >= fmt(T0 - timedelta(minutes=105))}   # first bin empty
+    assert policy.memory_trend(rows, "s", T0)["leak"]
+    assert not policy.memory_trend(short, "s", T0)["leak"]
+
+
+@pytest.mark.parametrize("alert_id,service", [("ALR-0105", "order-service"), ("ALR-0127", "notification-service")])
+def test_ip7_pack_leaks(alert_id: str, service: str):
+    d = policy.decide(facts_for(alert_id))
+    assert (d["decision"], d["fix_target"], d["root_cause_ref"]) == ("restart", service, None)
+
+
+# ---------------- IP8 ----------------
+
+@pytest.mark.parametrize("alert_id,low,high", [("ALR-0144", 1.9, 2.5), ("ALR-0154", 2.0, 2.6)])
+def test_ip8_pack_load_patterns(alert_id: str, low: float, high: float):
+    facts = facts_for(alert_id)
+    assert facts["load"]["load"] and low <= facts["load"]["ratio"] <= high
+    assert policy.decide(facts)["decision"] == "scale_up"
+
+
+def test_ip8_scale_up_not_allowed_escalates_but_keeps_the_service():
+    facts = facts_for("ALR-0154")
+    facts["allowed"]["checkout-api"] = ["rollback", "revert_config", "restart"]
+    d = policy.decide(facts)
+    assert (d["decision"], d["reason_code"], d["root_cause_service"], d["other_reasons"]) == \
+        ("escalate", "INSUFFICIENT_EVIDENCE", "checkout-api", ["LOAD_SATURATION"])
+
+
+# ---------------- IP10 ----------------
+
+def test_ip10_fix_must_be_allowed_for_the_service():
+    facts = facts_for("ALR-0137")
+    facts["allowed"]["checkout-api"] = ["restart"]
+    d = policy.decide(facts)
+    assert (d["decision"], d["fix_target"], d["other_reasons"]) == ("escalate", None, ["DEPLOY_REGRESSION"])
+
+
+def test_ip10_revert_carries_the_recorded_old_value():
+    facts = facts_for("ALR-0131")
+    result = policy.build_result("c", "t", facts, policy.decide(facts))
+    assert result["action"] == {"setting": "cache.ttl_s", "restore_value": "300", "current_value": "3"}
+
+
+# ---------------- all labelled cases ----------------
+
+LABELLED = [(p, REPO / "samples" / "expected" / p.name) for p in sorted((REPO / "samples").glob("*.json"))] + \
+           [(p, REPO / "code" / "tests" / "expected" / p.name) for p in sorted((REPO / "code" / "tests" / "cases").glob("*.json"))]
+
+
+@pytest.mark.parametrize("case,expected", LABELLED, ids=[p.stem for p, _ in LABELLED])
+def test_policy_engine_matches_every_label(case: Path, expected: Path):
+    c, e = json.loads(case.read_text()), json.loads(expected.read_text())
+    d = policy.decide(facts_for(c["input"]["alert_id"]))
+    assert d["decision"] == e["decision"] and d["reason_code"] in e["reason_code"]
+    assert (d["root_cause_service"], d["root_cause_ref"]) == (e["root_cause_service"], e["root_cause_ref"])
