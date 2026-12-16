@@ -14,7 +14,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver  # noqa: E402
 
 from app.data import DataPack  # noqa: E402
 from app.runtime import Runtime  # noqa: E402
-from tests.doubles import REPO, Oracle, SlowFaultyOracle, factory, reply  # noqa: E402
+from tests.doubles import REPO, Oracle, SlowFaultyOracle, factory  # noqa: E402
 
 S04 = {"case_id": "UC3-S04", "input": {"alert_id": "ALR-0131"}}
 SCORED = ("decision", "reason_code", "root_cause_service", "root_cause_ref", "fix_target", "needs_human",
@@ -92,27 +92,6 @@ def test_a_crash_between_a_nodes_writes_and_its_commit_resumes_instead_of_readin
     trace = [json.loads(l) for l in (rt.out_dir / "traces" / "run-uncommitted1.jsonl").read_text().splitlines()]
     assert [e["from"] for e in trace if e["kind"] == "resume"] != ["finished"]
     assert len(lines(rt, "itsm_incidents.jsonl")) == 1 and len(lines(rt, "ops_actions.jsonl")) == 1
-
-
-def test_a_run_resumed_between_two_decide_attempts_rebuilds_the_orchestrator_conversation(tmp_path: Path):
-    oracle, decides = Oracle(DataPack(REPO)), []
-
-    def responder(node, messages, tools):
-        if node == "orchestrator.decide":
-            decides.append(list(messages))                 # the desk appends to its list after the call
-            if len(decides) == 1:
-                return reply("not json")                   # policy check feeds back: a second decide attempt
-            if len(decides) == 2:
-                raise sqlite3.OperationalError("worker lost before the second attempt finished")
-        return oracle(node, messages, tools)
-    sink: list = []
-    rt, cp = runtime(tmp_path, responder, sink), saver(tmp_path / "cp.sqlite")
-    with pytest.raises(sqlite3.OperationalError):
-        rt.run(S04, tmp_path / "S04.json", "auto", run_id="run-redecide0001", checkpointer=cp)
-    status = rt.run(S04, tmp_path / "S04.json", "auto", run_id="run-redecide0001", checkpointer=cp)
-    assert status["status"] == "finalized" and sink[-1].nodes == ["orchestrator.decide"]
-    assert "Policy check failed" in decides[-1][-1]["content"]          # the feedback reached the retry
-    assert json.loads((tmp_path / "S04.json").read_text())["decision"] == "revert_config"
 
 
 def test_a_repeat_delivery_of_a_decided_run_runs_nothing_and_writes_nothing(tmp_path: Path):

@@ -107,7 +107,7 @@ def test_invalid_tool_call_is_refused_and_logged():
     assert "telemetry" in state["findings"]
 
 
-def test_wrong_decision_gets_policy_feedback_then_escalates():
+def test_a_wrong_decision_is_overruled_by_the_verified_evidence_in_one_call():
     class BadDecider(Oracle):
         def decide(self, facts, messages):
             return reply({"decision": "restart", "reason_code": "MEMORY_LEAK", "root_cause_service": "checkout-api",
@@ -115,8 +115,13 @@ def test_wrong_decision_gets_policy_feedback_then_escalates():
                           "other_reasons": [], "rationale": "newest"})
     state, events, llm = run_desk("ALR-0137", BadDecider(PACK))
     checks = kinds(events, "policy_check")
-    assert len(checks) == 3 and "decision='restart' should be 'rollback'" in checks[0]["issues"][0]
-    assert state["proposal"]["decision"] == "escalate"
+    assert llm.nodes.count("orchestrator.decide") == 1                     # no retry loop
+    assert len(checks) == 1 and checks[0]["result"] == "overruled"
+    assert "decision='restart' should be 'rollback'" in checks[0]["issues"][0]
+    assert {k: state["proposal"][k] for k in ("decision", "fix_target")} == {"decision": "rollback",
+                                                                           "fix_target": "DEP-3037"}
+    assert kinds(events, "decision")[-1]["source"] == "policy"
+    assert "overruled" in state["proposal"]["rationale"]
 
 
 def test_gate_adds_a_missing_specialist_after_two_revisions():

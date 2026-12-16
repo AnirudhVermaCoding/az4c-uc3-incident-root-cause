@@ -186,9 +186,10 @@ def test_eval_scores_failed_cases_zero_and_writes_score_json(cli_env: Path, caps
     assert cli.main(["eval", "--cases", str(cases)]) == 0
     score = json.loads((cli_env / "code" / "tests" / "score.json").read_text())
     assert score["per_case"] == {"BAD": 0.0, "UC3-S01": 1.0, "UC3-S05": 1.0} and score["score"] == 66.7
-    assert score["decision_path"] == {"BAD": "run failed", "UC3-S01": "verified evidence",
+    assert score["decision_path"] == {"BAD": "run failed", "UC3-S01": "verified evidence: orchestrator agreed",
                                       "UC3-S05": "IP2 coverage stop"}
     assert score["decision_paths"] == {"IP2 coverage stop": 1, "run failed": 1, "verified evidence": 1}
+    assert score["orchestrator_first_try"] == {"agreed": 1, "overruled": 0}
     assert "run failed" in capsys.readouterr().err
 
 

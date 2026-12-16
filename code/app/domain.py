@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Decision = Literal["rollback", "revert_config", "restart", "scale_up", "escalate"]
 Reason = Literal["DEPLOY_REGRESSION", "CONFIG_CHANGE", "MEMORY_LEAK", "LOAD_SATURATION",
                  "EXTERNAL_PROVIDER", "INSUFFICIENT_EVIDENCE"]
+# the reason code each fix goes with (IP4-IP8); escalate goes with EXTERNAL_PROVIDER or INSUFFICIENT_EVIDENCE
+FIX_REASON = {"rollback": "DEPLOY_REGRESSION", "revert_config": "CONFIG_CHANGE", "restart": "MEMORY_LEAK",
+              "scale_up": "LOAD_SATURATION"}
 Specialist = Literal["telemetry", "provider", "change", "resource"]
 SERVICE_RE = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 MINUTE_RE = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$"
@@ -101,6 +104,7 @@ class Target(Strict):
     service: str | None = None
     ref: str | None = None
     path: list[str] = Field(default_factory=list)
+    kind: Literal["deployment", "config"] | None = None   # filled from the candidate change once verified
 
 
 class ChangeFinding(Strict):
@@ -124,6 +128,25 @@ class DecisionProposal(Strict):
     policy: list[str] = Field(max_length=8)
     other_reasons: list[str] = Field(default_factory=list)
     rationale: str = Field(max_length=600)
+
+    @model_validator(mode="after")
+    def _fields_agree(self) -> DecisionProposal:
+        """The decision, reason code and fix target must describe one action (IP10-IP11)."""
+        d, problems = self.decision, []
+        if d in FIX_REASON and self.reason_code != FIX_REASON[d]:
+            problems.append(f"decision {d} goes with reason_code {FIX_REASON[d]}, not {self.reason_code}")
+        if d == "escalate" and self.reason_code not in ("EXTERNAL_PROVIDER", "INSUFFICIENT_EVIDENCE"):
+            problems.append(f"decision escalate goes with EXTERNAL_PROVIDER or INSUFFICIENT_EVIDENCE, "
+                            f"not {self.reason_code}")
+        if d == "escalate" and self.fix_target is not None:
+            problems.append("an escalation has fix_target null")
+        if d in ("rollback", "revert_config") and (not self.fix_target or self.fix_target != self.root_cause_ref):
+            problems.append(f"{d} needs fix_target = root_cause_ref = the change id")
+        if d in ("restart", "scale_up") and (not self.fix_target or self.fix_target != self.root_cause_service):
+            problems.append(f"{d} needs fix_target = root_cause_service")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
 
 FINDING_MODELS: dict[str, type[Strict]] = {

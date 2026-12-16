@@ -20,10 +20,9 @@ flowchart TD
     VER -->|"feedback, up to 2 retries"| SPEC
     VER -->|"still wrong: unverified, IP9"| DEC
     VER --> GATE
-    GATE -->|"all required evidence verified"| DEC["Orchestrator · decide (LLM)<br/>DecisionProposal"]
-    DEC --> PC{"policy_check<br/>(policy.decide)"}
-    PC -->|"feedback, up to 2 retries"| DEC
-    PC -->|"pass, or escalate IP9"| RESULT["result: schema + invariants"]
+    GATE -->|"all required evidence verified"| DEC["Orchestrator · decide (LLM)<br/>one DecisionProposal,<br/>logged as agreed or overruled"]
+    DEC --> PC{"policy.decide on verified facts<br/>(findings must back its cause)"}
+    PC -->|"decision, or escalate IP9"| RESULT["result: schema + invariants"]
     RESULT -->|"plain run / --auto-approve / no approval needed"| FIN
     RESULT -->|"--await-approval and needs_human"| PEND["pending proposal<br/>out/workflow.sqlite"]
     PEND --> UI["approval screen (127.0.0.1)<br/>or approve CLI"]
@@ -55,6 +54,7 @@ flowchart TD
 | `api.py`, `tasks.py` | Optional job path: FastAPI returns 202 and a task id; a Celery worker runs `Runtime.run` with a LangGraph SQLite checkpoint. See [async.md](async.md). |
 
 The model never sees free text written by people (commit messages, change-note bodies, runbook prose,
-allowlist notes). It sees only typed facts with a source tag. The deterministic policy is the referee: an
-agent's answer is accepted only when it matches the recomputed rule and only cites what its own tools
-returned.
+allowlist notes). It sees only typed facts with a source tag. The deterministic policy decides from verified
+evidence. A finding is accepted only when it matches the recomputed rule and cites only what its own tools
+returned. The orchestrator's decision proposal is recorded as agreed or overruled, but it cannot change the
+decision.

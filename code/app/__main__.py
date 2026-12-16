@@ -94,7 +94,9 @@ def decision_path(rt, run_id: str, result: dict[str, Any]) -> tuple[str, int]:
         return f"technical fallback: {result['escalated_because']}", fallback_calls
     last = ([e for e in events if e["kind"] == "decision"] or [{}])[-1]
     if last.get("source") == "orchestrator":
-        return "verified evidence", fallback_calls
+        return "verified evidence: orchestrator agreed", fallback_calls
+    if last.get("source") == "policy":
+        return f"verified evidence: orchestrator overruled ({last['overruled'][0]})", fallback_calls
     return ("IP2 coverage stop" if last.get("rule") == "IP2" else "unknown"), fallback_calls
 
 
@@ -129,14 +131,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"{name}  {scores[name]:.2f}  [{paths[name]}]" + (f"  missed: {', '.join(misses[name])}" if misses[name] else ""))
     total = round(100 * sum(scores.values()) / len(scores), 1) if scores else 0.0
     kinds = Counter(v.split(":")[0] for v in paths.values())
+    # how often the orchestrator's single proposal matched the verified-evidence decision without help
+    first_try = {"agreed": sum(v.endswith("orchestrator agreed") for v in paths.values()),
+                 "overruled": sum("orchestrator overruled" in v for v in paths.values())}
     print(f"Score: {total} over {len(scores)} cases ({sum(s == 1.0 for s in scores.values())} fully correct) | "
           f"model calls {totals['model_calls']}, tokens {totals['tokens']}, 429s {totals['rate_limited']}, "
           f"fallback-model calls {totals['model_fallback_calls']}")
-    print("Decision paths: " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))
+    print("Decision paths: " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items()))
+          + f" | orchestrator agreed {first_try['agreed']}, overruled {first_try['overruled']}")
     if cases_dir.is_relative_to(CODE_DIR / "tests"):
         report = {"score": total, "cases": len(scores), "fully_correct": sum(s == 1.0 for s in scores.values()),
                   "per_case": scores, "missed": {k: v for k, v in misses.items() if v}, **totals,
                   "decision_paths": dict(sorted(kinds.items())), "decision_path": paths,
+                  "orchestrator_first_try": first_try,
                   "models": {k: f"{v.provider}:{v.model}" for k, v in resolve_models().items()},
                   "weights": "equal weight per scored field present in each expected file"}
         (CODE_DIR / "tests" / "score.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

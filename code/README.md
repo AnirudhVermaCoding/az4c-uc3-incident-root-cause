@@ -42,7 +42,7 @@ Run from `code/` (activate `.venv` or call `.venv\Scripts\python.exe`):
 | `python -m app dashboard [--port 8765] [--host 127.0.0.1]` | The approval screen at http://127.0.0.1:8765. Needs no model keys: approving calls no model. |
 | `python -m app eval --cases ..\samples` | Runs every case (auto-approve; results in `out/eval/`) and scores it against `expected/`. |
 | `python -m app eval --cases tests\cases` | The same for the 23 authored cases. Also writes `tests/score.json`. |
-| `python -m pytest` | 96 offline tests that use explicit test doubles. `tests/conftest.py` refuses any real HTTP request, so the suite cannot reach a provider. 9 more cover crash recovery around approval and persistence. With `requirements-async.txt` installed, 28 more cover the job API, the Celery task (retries, budget, lock fencing, recovery sweep) and checkpoint resume. |
+| `python -m pytest` | 96 offline tests that use explicit test doubles. `tests/conftest.py` refuses any real HTTP request, so the suite cannot reach a provider. 9 more cover crash recovery around approval and persistence. 197 more cover the decide step (`tests/test_decide.py`): every labelled case crossed with each kind of bad orchestrator reply seen live, the UC3-PACK-0168 replay, the escalation paths and the proposal contract. With `requirements-async.txt` installed, 27 more cover the job API, the Celery task (retries, budget, lock fencing, recovery sweep) and checkpoint resume. |
 | `python -m tests.fixture_dashboard` | A labelled test fixture: the approval screen on scripted runs at http://127.0.0.1:8766, in a temp folder. No model call. |
 | `docker compose up -d --build` | Optional async job path: FastAPI answers `POST /api/runs` with 202 and a task id, Celery workers on Redis run the case. Integration tests with no provider access: `docker compose -p uc3qa -f docker-compose.yml -f docker-compose.qa.yml run --rm tests`. See [docs/async.md](docs/async.md). |
 
@@ -75,8 +75,11 @@ A LangGraph `StateGraph` (`agents.py`). The diagram is in [docs/architecture.md]
    A mismatch gets concrete feedback (e.g. `DEP-3034 02:28 is not before checkout-api onset 02:25`) and up to
    2 retries. If the finding is still wrong, it is marked unverified, the run escalates under IP9, and the
    trace shows why.
-6. **orchestrator.decide** (LLM) proposes the decision. **policy_check** compares it with `policy.decide`,
-   with up to 2 retries; if it still disagrees, the run escalates (IP9).
+6. **orchestrator.decide** (LLM) proposes the decision once, without seeing the policy engine's answer. The
+   decision itself comes from `policy.decide` over the verified facts. A proposal that matches it is logged as
+   `agreed`. One that disagrees or is invalid is logged as `overruled`, with the difference, and the engine's
+   decision stands; there is no retry loop. The run escalates (IP9) as before on an unverified finding, the
+   budget, a provider outage, or verified findings that do not back the engine's cause.
 7. The runtime builds the result (timeline and citations from verified facts), then validates it against the
    official Draft 2020-12 schema and the cross-field invariants. It then finalizes the run or stores a pending
    proposal.
@@ -180,10 +183,13 @@ Gemini path has not been run live: the key tried on 15 Dec got HTTP 403 (a billi
 - **Transport problems** (429, timeout, 5xx). Up to 3 retries per call, with backoff that honours
   `Retry-After` up to 30 s, inside the run budget. A longer `Retry-After`, or retries running out, switches to
   `FALLBACK_MODEL`. Every attempt is logged. Rate-limited attempts do not count toward the 12-call cap.
-- **Content problems** (malformed JSON, invalid tool call, schema error, failed verification, failed policy
-  check). Up to 2 retries with concrete feedback, counted separately from transport retries.
+- **Content problems** (malformed JSON, invalid tool call, schema error, failed verification) in a plan or a
+  finding. Up to 2 retries with concrete feedback: each bad field with the value sent and the values allowed.
+  These retries are counted separately from transport retries. An invalid or disagreeing decision proposal
+  is overruled, not retried.
 - **Budget, rate-limit exhaustion, or a still-wrong finding.** The run escalates `INSUFFICIENT_EVIDENCE` (IP9)
-  with `escalated_because`, so the on-call engineer still gets a ticket.
+  with `escalated_because`, which names any cause already verified, so the on-call engineer still gets a
+  ticket with a lead.
 - **Auth errors and bad requests.** Not retried. The run fails with exit 1 and writes nothing.
 
 ## Approval screen
@@ -258,19 +264,25 @@ accepted code), `needs_human`, `root_cause_service`, `root_cause_ref`, `must_cit
 continues.
 
 `eval` also records how each decision was reached, from the run's own trace:
-- `verified evidence`: every finding passed verification, and the orchestrator's decision passed the policy
-  check.
+- `verified evidence: orchestrator agreed`: every finding passed verification, and the orchestrator's single
+  proposal matched the policy decision.
+- `verified evidence: orchestrator overruled (...)`: every finding passed verification; the proposal was wrong
+  or invalid, so the policy decision stood. The first difference is recorded.
 - `IP2 coverage stop`: too little usable data, so the run stopped before any model call.
-- `technical fallback`: an IP9 escalation because of the budget, an unverified finding, a provider failure or a
-  decision that failed the policy check. The reason is recorded.
+- `technical fallback`: an IP9 escalation because of the budget, an unverified finding, a provider failure, or
+  verified findings that do not back the policy decision. The reason is recorded.
 
 `tests/score.json` holds:
 - the score, per-case scores and misses
 - the totals: model-call attempts, tokens, 429s, and calls served by the fallback model
 - the models used
 - each case's path (`decision_path`) and the path counts (`decision_paths`)
+- `orchestrator_first_try`: how many proposals were agreed or overruled. The score credits the verified
+  evidence; this count is how the orchestrator did on its own.
 
-Final live runs, 15 Dec (Python 3.12, Groq `gpt-oss-120b` / `gpt-oss-20b`, fallback `qwen3.8-27b`):
+Final live runs, 15 Dec (Python 3.12, Groq `gpt-oss-120b` / `gpt-oss-20b`, fallback `qwen3.8-27b`). These
+runs used the earlier decide step, a policy-check loop with up to 2 retries. The 16 Dec change (step 6 above)
+has been tested offline only; no live eval has been run since.
 
 | Suite | Score | Decision paths | Model calls | Tokens | Fallback-model calls |
 | --- | --- | --- | --- | --- | --- |
@@ -288,11 +300,15 @@ No run failed. Every 429 was retried within its run.
   3. it proposed `rollback` / `DEPLOY_REGRESSION` for a config change.
 
   The policy check rejected each one, so the run escalated `INSUFFICIENT_EVIDENCE` with `escalated_because`.
-  It scores 0.29 (2 of 7 fields).
-- **The decision depends on the policy-check loop.** Only 7 of the 22 orchestrator decisions passed the policy
+  It scores 0.29 (2 of 7 fields). The 16 Dec decide change addresses this. The verified evidence now decides,
+  and each of the three replies is overruled in one call. `tests/test_decide.py` replays all three, and each
+  ends in `revert_config` CHG-7041 with `needs_human` true. It also crosses every labelled case with each
+  kind of bad reply seen live.
+- **The decision depended on the policy-check loop.** Only 7 of the 22 orchestrator decisions passed the policy
   check on the first attempt; 14 passed after one or two rounds of feedback. The specialists needed 12 feedback
   rounds in all. In 9 runs the orchestrator needed one revision to add a specialist the gate required. The score
-  measures the whole checked loop, not the model's first answer.
+  measured the whole checked loop, not the model's first answer. The orchestrator's first-try rate is now
+  reported separately (`orchestrator_first_try`).
 - **The models vary between runs.** These are single live runs at temperature 0 on hosted models, so a re-run
   can differ by a case or two.
 - **An earlier run that day scored 100.0, but 8 cases took the safety path.** That run came before three fixes.
@@ -323,9 +339,11 @@ live score also measures whether the agents get there through verification. How 
 ## Known gaps
 
 - **Part B `change` editing is not built.** `approve --action change` exits 2.
-- **The deterministic policy is the referee.** An agent cannot override it. A wrong agent answer costs retries
-  and, at worst, a safe escalation. This is by design: it keeps the model's role to choosing the team, reading
-  tool output and proposing a decision, each of which is checked.
+- **The deterministic policy decides; the orchestrator's decision is advisory.** Once the evidence is verified,
+  `policy.decide` sets the decision and the orchestrator's proposal is only logged as agreed or overruled. The
+  models still choose the team, run the tools and write the findings, and the verifier checks each of those.
+  The score therefore measures verified evidence, not the orchestrator's judgement; `orchestrator_first_try`
+  reports that. A wrong finding still costs retries and, at worst, a safe escalation.
 - **Some policy limits are our own conventions.** The ≥ 10 healthy minutes per baseline day, the ≥ 30 local
   healthy minutes and the ≥ 12 samples per memory bin are conventions that the policy text does not fix.
 - **Approval is not authenticated.** The screen trusts the loopback user, and the reviewer name is
