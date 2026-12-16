@@ -86,6 +86,11 @@ the API and the workers (compose does); a worker's own value does not override t
 
 ## Tests (QA pass, 16 Dec 2026)
 
+The counts in this table were measured before `tests/test_decide.py` (197 tests) was added in `49c4ebc`.
+Re-run on `49c4ebc` on 17 Dec, with keys blank and no provider reachable: offline with `requirements-async.txt`
+**329 passed**, 1 skipped; a fresh clone with `requirements.txt` only **302 passed**, 3 skipped; integration in
+the sealed compose stack **17 passed**.
+
 | Suite | Where | Result |
 | --- | --- | --- |
 | Offline, with `requirements-async.txt` | Windows, Python 3.12, keys unset | **133 passed**, 1 skipped (the integration module) |

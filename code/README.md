@@ -280,9 +280,11 @@ continues.
 - `orchestrator_first_try`: how many proposals were agreed or overruled. The score credits the verified
   evidence; this count is how the orchestrator did on its own.
 
-Final live runs, 15 Dec (Python 3.12, Groq `gpt-oss-120b` / `gpt-oss-20b`, fallback `qwen3.8-27b`). These
-runs used the earlier decide step, a policy-check loop with up to 2 retries. The 16 Dec change (step 6 above)
-has been tested offline only; no live eval has been run since.
+Final live runs, 15 Dec (Python 3.12, Groq `gpt-oss-120b` / `gpt-oss-20b`, fallback `qwen3.8-27b`). They
+measured the code committed as `fa3958b`, which used the earlier decide step, a policy-check loop with up to 2
+retries. The 16 Dec change (step 6 above, `49c4ebc`) has been tested offline (`tests/test_decide.py`) and by
+three single live S04 runs on 16 Dec (4 model calls each, the orchestrator agreed, approved on the CLI or the
+screen). No live eval has been run since, so the table below has not been re-measured on the current code.
 
 | Suite | Score | Decision paths | Model calls | Tokens | Fallback-model calls |
 | --- | --- | --- | --- | --- | --- |
@@ -338,6 +340,9 @@ live score also measures whether the agents get there through verification. How 
 
 ## Known gaps
 
+- **Scope is Part A plus the approval screen.** A plain `run` saves at once with approval `not_collected`; the
+  human pause is opt-in with `--await-approval`. Part B's default pause before saving is therefore not the
+  default here.
 - **Part B `change` editing is not built.** `approve --action change` exits 2.
 - **The deterministic policy decides; the orchestrator's decision is advisory.** Once the evidence is verified,
   `policy.decide` sets the decision and the orchestrator's proposal is only logged as agreed or overruled. The
@@ -353,8 +358,11 @@ live score also measures whether the agents get there through verification. How 
 ## Discrepancies found in the pack
 
 - **ALR-0107 does not exist.** The README/USE_CASE example uses it, but the alerts table has no such alert.
-- **The instructions disagree on committing the data pack.** COMMON.md says not to commit it, but the brief
-  and START_HERE say to push the starter as downloaded. Confirm with the recruiter.
+- **The instructions disagree on committing the data pack.** COMMON.md says "Don't commit the data pack to
+  your repository; we use our own copy", while section 8 of the brief and START_HERE.md say to push the starter
+  as downloaded, with `data/`, `docs/`, `samples/` and `schema/` unchanged. This repository follows the brief:
+  the UC3 starter is included unchanged (every file matches its `pack.json` checksum), and the code reads the
+  pack only through `DATA_DIR`, so a reviewer's own copy works the same way.
 - **`pack.json` is incomplete.** It does not list the hook files or `check_setup.py`.
 - **The starter `code/.gitignore` ignored `tests/score.json`**, which is a deliverable. This build stops
   ignoring it.
