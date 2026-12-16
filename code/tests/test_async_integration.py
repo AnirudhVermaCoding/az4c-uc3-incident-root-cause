@@ -302,6 +302,19 @@ def test_a_crash_right_after_a_completed_step_resumes_at_the_next_step(stack):
     assert len(stack.lines("itsm_incidents.jsonl")) == 1 and len(stack.lines("ops_actions.jsonl")) == 1
 
 
+def test_a_run_that_kills_its_worker_every_time_ends_failed_after_max_starts(stack):
+    stack.start_worker("w1", FAKE_DIE_NODE="orchestrator.decide", FAKE_DIE_TIMES=99, MAX_RUN_STARTS=3, LOCK_TTL=3)
+    task = stack.submit(S04, "auto")
+    done = stack.wait_state(task["task_id"], {"succeeded", "failed"}, timeout=120)
+    assert (done["state"], done["run_status"]) == ("failed", "failed") and "TooManyStarts" in done["error"]
+    assert len(stack.kinds(task["task_id"], "run_start")) == 3 and len(stack.kinds(task["task_id"], "gave_up")) == 1
+    assert stack.worker_log().count("exited with 'exitcode 137'") == 3
+    assert stack.checkpoints(task["task_id"]) > 0                    # kept for whoever looks into it
+    assert stack.lines("itsm_incidents.jsonl") == [] and stack.lines("ops_actions.jsonl") == []
+    time.sleep(5)                                                    # acked: no further delivery
+    assert stack.row(task["task_id"])["status"] == "failed" and len(stack.kinds(task["task_id"], "gave_up")) == 1
+
+
 def test_a_lost_worker_is_recovered_by_another_worker(stack):
     a = stack.start_worker("wa", FAKE_LLM_DELAY_MS=800, TASK_TIME_LIMIT=20, TASK_SOFT_TIME_LIMIT=18,
                            BROKER_VISIBILITY_TIMEOUT=10)

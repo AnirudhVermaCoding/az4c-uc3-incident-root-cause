@@ -175,6 +175,31 @@ def test_a_retried_run_cannot_exceed_the_model_call_cap(env):
     assert trace(env.rt, run_id, "agent_failure")                         # fail closed, as a live overrun would
 
 
+def test_a_run_that_keeps_killing_its_worker_is_failed_after_max_starts(env):
+    run_id = "run-crashloop001"
+    env.rt.record_queued(run_id, S04, "auto", tasks.out_path(env.rt, run_id))
+    sql(env.rt, "UPDATE runs SET status='running', owner='a-process-that-died' WHERE run_id=?", run_id)
+    path = env.rt.out_dir / "traces" / f"{run_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((json.dumps({"kind": "run_start"}) + "\n") * tasks.MAX_STARTS)    # every earlier start died
+    res = env.results[run_id] = tasks.run_case.apply((run_id, S04, "auto"), task_id=run_id)
+    assert res.state == "FAILURE" and f"started {tasks.MAX_STARTS} times" in str(res.result)
+    assert env.sink == [] and len(trace(env.rt, run_id, "run_start")) == tasks.MAX_STARTS   # nothing ran
+    assert trace(env.rt, run_id, "gave_up")[0]["max_starts"] == tasks.MAX_STARTS
+    view = env.client.get(f"/api/tasks/{run_id}").json()
+    assert (view["state"], view["run_status"]) == ("failed", "failed") and "TooManyStarts" in view["error"]
+    assert not (env.rt.mock_dir / "itsm_incidents.jsonl").exists()
+    assert env.rt.unfinished(0) == []                                    # the sweep will not re-send it
+
+
+def test_a_run_below_max_starts_still_resumes(env):
+    run_id = "run-crashloop002"
+    path = env.rt.out_dir / "traces" / f"{run_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((json.dumps({"kind": "run_start"}) + "\n") * (tasks.MAX_STARTS - 1))
+    assert tasks.run_case.apply((run_id, S04, "auto"), task_id=run_id).result["status"] == "finalized"
+
+
 def test_a_stale_worker_cannot_commit_after_its_lock_is_taken_over(env):
     run_id, takeover = "run-takeover0001", {}
 

@@ -59,6 +59,7 @@ Celery delivers at least once. These pieces make the effect happen once:
 | `task_soft_time_limit` / `task_time_limit` | 300 s / 330 s | the run `Budget` already stops at 240 s; the soft limit raises in the task (run marked failed), the hard limit kills the process and the worker's main process marks the run failed (only if no newer delivery has claimed it since). Both are final: not retried, the message is acknowledged. **Keep the hard limit above the soft one**: the prefork pool arms the hard limit only when the soft one fires, so a hard limit below the soft one is never enforced (seen in QA: `soft=60, hard=3` ran 7 s to completion). |
 | `LOCK_TTL` | hard limit + 5 s | the lock outlives any live holder; owner fencing covers the case where it does not |
 | Broker `visibility_timeout` | 900 s | longer than the hard limit, so a live task is not handed to a second worker |
+| `MAX_RUN_STARTS` | 8 (retries + 4) | how many times one run may start. `task_reject_on_worker_lost` requeues a run whose process died, which would loop forever for a run that kills its process every time (out of memory in one step, say). Every start is a `run_start` line in the run's trace; the delivery that finds the cap reached logs `gave_up`, marks the run `failed` (error `TooManyStarts`), keeps the checkpoint and acknowledges the message. |
 | `RECOVERY_SWEEP_S` / `RECOVERY_STALE_S` | 60 s / 900 s | how often to look for lost runs, and how long a run may sit untouched before it counts as lost |
 
 ## Run it
@@ -87,10 +88,10 @@ the API and the workers (compose does); a worker's own value does not override t
 
 | Suite | Where | Result |
 | --- | --- | --- |
-| Offline, with `requirements-async.txt` | Windows, Python 3.12, keys unset | **131 passed**, 1 skipped (the integration module) |
+| Offline, with `requirements-async.txt` | Windows, Python 3.12, keys unset | **133 passed**, 1 skipped (the integration module) |
 | Offline, fresh venv from `requirements.txt` only | same; no redis, celery, fastapi or checkpoint package installed | **105 passed**, 3 skipped (`test_api`, `test_checkpoint`, integration skip cleanly); the CLI tests (`run`, `eval`, `approve`, exit code 2 on bad input) pass |
 | Offline, the original project venv | same | **110 passed**, 2 skipped |
-| Integration (`docker compose ... --profile test run --rm tests`) | Linux containers, Redis 7, real `celery worker` processes, sealed network | **16 passed** |
+| Integration (`docker compose ... --profile test run --rm tests`) | Linux containers, Redis 7, real `celery worker` processes, sealed network | **17 passed** |
 
 Offline (fakeredis, eager Celery, threads): 202/200/422/404/409/503 answers; status read from the run row (correct
 while Redis is down); `retrying` between attempts and `failed` once retries run out; one cumulative budget across
@@ -109,7 +110,9 @@ with no writes, survives a redelivery and a worker restart, and is rejected thro
 nothing written; transient faults retry and resume after `plan`; retry exhaustion ends `failed` with no ticket; bad
 input fails once with no retry; the soft limit and the hard limit (a call that swallows the soft limit) both end
 `failed`, once, with no ticket; a pool process killed (`os._exit(137)`) right after `gate` completed is requeued,
-resumes, and only `decide` is asked again; a SIGKILLed pool process and a SIGKILLed whole worker are recovered;
+resumes, and only `decide` is asked again; a run whose process dies at `decide` every time ends `failed` after 3
+starts (`MAX_RUN_STARTS=3`) with no ticket and no further delivery; a SIGKILLed pool process and a SIGKILLed whole
+worker are recovered;
 simultaneous duplicate submits and the same run delivered to two workers run once; a worker whose lock expired
 mid-run is superseded by the taker and writes nothing (one ticket, one action); 8 distinct runs on 2 × 2 slots
 overlap in time and each write one ticket; a run whose message was deleted from Redis is re-sent by the sweep.
@@ -199,9 +202,9 @@ remain the 15 Dec results.
 - **Idempotency window.** Without an `Idempotency-Key`, the same case and mode within `IDEMPOTENCY_TTL_S` returns
   the first task; send a fresh key to run it again. A submit that died between storing the key and queueing is
   re-sent by the recovery sweep after `RECOVERY_STALE_S` (15 min by default), not at once.
-- **A run that kills its process every time is requeued without limit** (`task_reject_on_worker_lost`). Model
-  calls stay capped by the carried budget, but nothing counts process deaths; a deterministic crash (out of memory
-  in a tool, say) loops until someone deletes the message. Celery 5.7's `task_retry_on_worker_lost` would bound it.
+- **The start cap counts every start.** Transient retries, lost-worker redeliveries and sweep re-sends share
+  `MAX_RUN_STARTS` (8), so a run that used its 4 retries can survive only 3 process deaths. A process that dies
+  while writing a trace line can tear that line, and the start it records is then not counted.
 - **A broker restart redelivers unacknowledged messages** older than the visibility timeout; the lock and the run
   row absorb these (seen in QA as `busy` then a duplicate no-op), but they cost a worker slot for a moment.
 - **An approval claim lapses after 60 s.** An approval slower than that (a stalled mock-system write) can be taken

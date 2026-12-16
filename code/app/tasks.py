@@ -28,13 +28,15 @@ from celery.signals import worker_ready
 from celery.utils.log import get_task_logger
 from celery.utils.time import get_exponential_backoff_interval
 
-from .runtime import CODE_DIR, REPO_DIR, Runtime, StaleRun
+from .runtime import CODE_DIR, REPO_DIR, Runtime, StaleRun, TooManyStarts
 
 REDIS_URL = os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
 SOFT_LIMIT = int(os.environ.get("TASK_SOFT_TIME_LIMIT") or 300)   # the run Budget already stops at 240 s
 HARD_LIMIT = int(os.environ.get("TASK_TIME_LIMIT") or 330)
 LOCK_TTL = int(os.environ.get("LOCK_TTL") or HARD_LIMIT + 5)      # outlives the hard limit; fencing covers less
 MAX_RETRIES = 4
+# every start counts: retries, redeliveries after a lost worker, sweep re-sends. Bounds a run that kills its process
+MAX_STARTS = int(os.environ.get("MAX_RUN_STARTS") or MAX_RETRIES + 4)
 SWEEP_S = int(os.environ.get("RECOVERY_SWEEP_S") or 60)
 STALE_S = int(os.environ.get("RECOVERY_STALE_S") or 900)
 TRANSIENT = (sqlite3.OperationalError, redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
@@ -154,7 +156,7 @@ def run_case(self, run_id: str, case: dict[str, Any], mode: str = "await") -> di
     try:
         with run_lock(run_id), checkpointer(rt.out_dir) as saver:
             status = rt.run(case, out_path(rt, run_id), mode, run_id=run_id, checkpointer=saver, owner=owner,
-                            on_error=left_as)
+                            on_error=left_as, max_starts=MAX_STARTS)
             if not status.get("duplicate"):
                 saver.delete_thread(run_id)          # decided: the checkpoint is no longer needed
     except RunBusy as exc:
@@ -164,6 +166,9 @@ def run_case(self, run_id: str, case: dict[str, Any], mode: str = "await") -> di
     except StaleRun as exc:
         log.warning("run %s: %s", run_id, exc)    # another delivery owns it now and will decide it
         return {"run_id": run_id, "status": "superseded", "duplicate": True}
+    except TooManyStarts as exc:
+        log.error("%s", exc)                      # the row is failed and the checkpoint kept; the message is acked
+        raise
     except TRANSIENT as exc:
         if self.request.retries >= MAX_RETRIES:
             log.error("run %s failed after %d attempts: %s", run_id, MAX_RETRIES + 1, exc)

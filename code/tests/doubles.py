@@ -138,10 +138,11 @@ class SlowFaultyOracle(Oracle):
     counts are kept in a file per alert, so they hold across worker processes and retries."""
 
     def __init__(self, pack: DataPack, delay_s: float = 0.0, fail_at: str | None = None, fail_times: int = 0,
-                 fault_dir: str | None = None, die_at: str | None = None, stuck_at: str | None = None):
+                 fault_dir: str | None = None, die_at: str | None = None, stuck_at: str | None = None,
+                 die_times: int = 1):
         super().__init__(pack)
         self.delay_s, self.fail_at, self.fail_times, self.fault_dir = delay_s, fail_at, fail_times, fault_dir
-        self.die_at, self.stuck_at = die_at, stuck_at
+        self.die_at, self.stuck_at, self.die_times = die_at, stuck_at, die_times
         self.failed: dict[str, int] = {}
 
     def _bump(self, alert_id: str) -> int:
@@ -157,7 +158,7 @@ class SlowFaultyOracle(Oracle):
     def __call__(self, node: str, messages: list[dict], tools) -> dict:
         if self.delay_s:
             time.sleep(self.delay_s)
-        if node == self.die_at and self._bump(f"die-{payload(messages)['alert']['alert_id']}") == 1:
+        if node == self.die_at and self._bump(f"die-{payload(messages)['alert']['alert_id']}") <= self.die_times:
             os._exit(137)                                  # like SIGKILL: no cleanup, no exception handlers
         if node == self.stuck_at:                          # like a C call that never returns to Python: the soft
             end = time.monotonic() + 120                   # time limit is swallowed, only the hard limit stops it
@@ -182,6 +183,7 @@ def env_factory() -> Callable:
                                     fail_times=int(env.get("FAKE_FAULT_TIMES") or 0),
                                     fault_dir=env.get("FAKE_FAULT_DIR") or None,
                                     die_at=env.get("FAKE_DIE_NODE") or None,
+                                    die_times=int(env.get("FAKE_DIE_TIMES") or 1),
                                     stuck_at=env.get("FAKE_STUCK_NODE") or None))
 
 

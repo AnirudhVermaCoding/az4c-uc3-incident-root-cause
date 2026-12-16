@@ -42,7 +42,7 @@ Run from `code/` (activate `.venv` or call `.venv\Scripts\python.exe`):
 | `python -m app dashboard [--port 8765] [--host 127.0.0.1]` | The approval screen at http://127.0.0.1:8765. Needs no model keys: approving calls no model. |
 | `python -m app eval --cases ..\samples` | Runs every case (auto-approve; results in `out/eval/`) and scores it against `expected/`. |
 | `python -m app eval --cases tests\cases` | The same for the 23 authored cases. Also writes `tests/score.json`. |
-| `python -m pytest` | 96 offline tests that use explicit test doubles. `tests/conftest.py` refuses any real HTTP request, so the suite cannot reach a provider. 9 more cover crash recovery around approval and persistence. With `requirements-async.txt` installed, 26 more cover the job API, the Celery task (retries, budget, lock fencing, recovery sweep) and checkpoint resume. |
+| `python -m pytest` | 96 offline tests that use explicit test doubles. `tests/conftest.py` refuses any real HTTP request, so the suite cannot reach a provider. 9 more cover crash recovery around approval and persistence. With `requirements-async.txt` installed, 28 more cover the job API, the Celery task (retries, budget, lock fencing, recovery sweep) and checkpoint resume. |
 | `python -m tests.fixture_dashboard` | A labelled test fixture: the approval screen on scripted runs at http://127.0.0.1:8766, in a temp folder. No model call. |
 | `docker compose up -d --build` | Optional async job path: FastAPI answers `POST /api/runs` with 202 and a task id, Celery workers on Redis run the case. Integration tests with no provider access: `docker compose -p uc3qa -f docker-compose.yml -f docker-compose.qa.yml run --rm tests`. See [docs/async.md](docs/async.md). |
 

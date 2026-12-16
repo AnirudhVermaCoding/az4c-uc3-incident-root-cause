@@ -47,9 +47,14 @@ class StaleRun(RuntimeError):
     """Another worker or approver took this run over; this one must not write."""
 
 
+class TooManyStarts(RuntimeError):
+    """The run already started max_starts times (retries, or processes that died in it): it is failed, not run."""
+
+
 def spent(trace: Path) -> dict[str, int]:
-    """Model calls, tool calls, tokens and 429s already used by earlier attempts of a run, from its trace."""
-    used = {"calls": 0, "tool_calls": 0, "tokens": 0, "rate_limited": 0}
+    """Model calls, tool calls, tokens and 429s already used by earlier attempts of a run, and how many attempts
+    started (including ones whose process died), from its trace."""
+    used = {"calls": 0, "tool_calls": 0, "tokens": 0, "rate_limited": 0, "starts": 0}
     if not trace.exists():
         return used
     for line in trace.read_text(encoding="utf-8").splitlines():
@@ -63,6 +68,8 @@ def spent(trace: Path) -> dict[str, int]:
             used["tokens"] += int((event.get("usage") or {}).get("total_tokens") or 0)
         elif event.get("kind") == "tool_call":
             used["tool_calls"] += 1
+        elif event.get("kind") == "run_start":
+            used["starts"] += 1
     return used
 
 
@@ -182,6 +189,7 @@ class Runtime:
             raise InputError(str(exc)) from exc
         trace = self.out_dir / "traces" / f"{run_id}.jsonl"
         prior = spent(trace)                           # a retried run keeps one budget across its attempts
+        prior.pop("starts")
         log = Tracer(trace, run_id)
         budget = Budget(**prior)
         self.last_budget = budget
@@ -227,14 +235,16 @@ class Runtime:
     # ---------------- run ----------------
     def run(self, case: dict[str, Any], out_path: Path, mode: str = "plain", run_id: str | None = None,
             checkpointer: Any = None, owner: str | None = None,
-            on_error: Callable[[BaseException], str] = lambda exc: "failed") -> dict[str, Any]:
+            on_error: Callable[[BaseException], str] = lambda exc: "failed",
+            max_starts: int | None = None) -> dict[str, Any]:
         """mode: plain (save now), auto (auto-approve), await (pause needs_human runs for approval).
 
         A caller-chosen run_id (the job queue) makes a repeat delivery safe: a decided run (pending, finalized,
         rejected) is returned as it is, re-emitting any output a crash left unwritten; any other is claimed and
         resumes from its checkpoint. `owner` fences the claim: once another delivery claims the run, this one
         can no longer change it (StaleRun). `on_error` names the status a failed attempt leaves (the job queue
-        says `retrying` when it will try again, so no reader sees a retried run as failed)."""
+        says `retrying` when it will try again, so no reader sees a retried run as failed). `max_starts` bounds
+        how often a run may start, so one that kills its worker on every delivery ends failed (TooManyStarts)."""
         run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         owner = owner or uuid.uuid4().hex
         out_path = Path(out_path).resolve()
@@ -247,6 +257,11 @@ class Runtime:
             row = db.execute("SELECT status, out_path, result FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if not claimed:
             return self._repeat(run_id, row)
+        trace = self.out_dir / "traces" / f"{run_id}.jsonl"
+        if max_starts and (starts := spent(trace)["starts"]) >= max_starts:
+            Tracer(trace, run_id)({"kind": "gave_up", "starts": starts, "max_starts": max_starts})
+            self._move(run_id, owner, ("running",), "failed")
+            raise TooManyStarts(f"run {run_id} started {starts} times without finishing; not starting it again")
         try:
             result, info = self.diagnose(case, run_id, checkpointer)
         except BaseException as exc:
