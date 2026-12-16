@@ -340,9 +340,9 @@ live score also measures whether the agents get there through verification. How 
 
 ## Known gaps
 
-- **Scope is Part A plus the approval screen.** A plain `run` saves at once with approval `not_collected`; the
-  human pause is opt-in with `--await-approval`. Part B's default pause before saving is therefore not the
-  default here.
+- **Scope is Part A (Associate role) plus the approval screen.** A plain `run` saves at once with approval
+  `not_collected`; the human pause is opt-in with `--await-approval`. Part B's default pause before saving is
+  therefore not the default here. The 23 test cases and the approval screen are Associate bonus items.
 - **Part B `change` editing is not built.** `approve --action change` exits 2.
 - **The deterministic policy decides; the orchestrator's decision is advisory.** Once the evidence is verified,
   `policy.decide` sets the decision and the orchestrator's proposal is only logged as agreed or overruled. The
