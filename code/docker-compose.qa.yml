@@ -1,0 +1,28 @@
+# Zero-provider QA overlay: no model keys, the scripted test double, no route out of Docker for the processes that
+# run the workflow (workers, tests), and QA-only state (run it under its own project name, so the out/ and Redis
+# volumes are its own; mock records go to a volume, not the repository's mock_system/). The API, flower and the
+# approval screen also join the default network only so their ports reach 127.0.0.1; none of them calls a model.
+#   docker compose -p uc3qa -f docker-compose.yml -f docker-compose.qa.yml up -d --build
+#   docker compose -p uc3qa -f docker-compose.yml -f docker-compose.qa.yml run --rm tests
+x-qa-env: &qa
+  GROQ_API_KEY: ""
+  GEMINI_API_KEY: ""
+  APP_LLM_FACTORY: tests.doubles:env_factory
+
+x-qa-mock: &qa-mock
+  - qa-mock:/app/mock_system
+
+services:
+  redis: {networks: [sealed]}
+  worker: {environment: *qa, volumes: *qa-mock, networks: [sealed]}
+  tests: {environment: *qa, volumes: *qa-mock, networks: [sealed]}
+  api: {environment: *qa, volumes: *qa-mock, networks: [sealed, default]}
+  flower: {environment: *qa, volumes: *qa-mock, networks: [sealed, default]}
+  dashboard: {environment: *qa, volumes: *qa-mock, networks: [sealed, default]}
+
+networks:
+  sealed:
+    internal: true                # no gateway: nothing on it can reach the internet
+
+volumes:
+  qa-mock:

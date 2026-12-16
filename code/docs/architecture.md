@@ -52,6 +52,7 @@ flowchart TD
 | `runtime.py` | Run modes, schema validation, the SQLite run store, the outbox, the mock records, traces and approval. |
 | `dashboard.py` | The approval screen: a Flask page on the loopback address that uses the same approval service as the CLI. |
 | `__main__.py` | `run`, `eval`, `approve`, `dashboard`, with exit codes 0/2/1. |
+| `api.py`, `tasks.py` | Optional job path: FastAPI returns 202 and a task id; a Celery worker runs `Runtime.run` with a LangGraph SQLite checkpoint. See [async.md](async.md). |
 
 The model never sees free text written by people (commit messages, change-note bodies, runbook prose,
 allowlist notes). It sees only typed facts with a source tag. The deterministic policy is the referee: an

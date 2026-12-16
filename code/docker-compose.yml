@@ -1,0 +1,98 @@
+# Job API + Celery workers + Redis, all on this machine (run from code/). See docs/async.md.
+#   docker compose up -d --build                 # redis, api, worker, flower, dashboard
+#   docker compose up -d --scale worker=4        # scale workers apart from the API
+#   docker compose run --rm tests                # integration tests (own Redis db, own workers)
+# Every port is published on 127.0.0.1 only: the API has no authentication.
+name: uc3
+
+x-app: &app
+  build: .
+  image: uc3-incident-desk
+  env_file:
+    - path: .env              # model keys for real runs; optional
+      required: false
+  environment: &env
+    REDIS_URL: redis://redis:6379/0
+    DATA_DIR: /app
+    API_WORKERS: ${API_WORKERS:-2}
+    CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-2}
+    TASK_SOFT_TIME_LIMIT: ${TASK_SOFT_TIME_LIMIT:-300}
+    TASK_TIME_LIMIT: ${TASK_TIME_LIMIT:-330}
+    BROKER_VISIBILITY_TIMEOUT: ${BROKER_VISIBILITY_TIMEOUT:-900}
+    RECOVERY_SWEEP_S: ${RECOVERY_SWEEP_S:-60}
+    RECOVERY_STALE_S: ${RECOVERY_STALE_S:-900}
+    IDEMPOTENCY_TTL_S: ${IDEMPOTENCY_TTL_S:-3600}
+    CELERY_TASK_ALWAYS_EAGER: ${CELERY_TASK_ALWAYS_EAGER:-0}
+    APP_LLM_FACTORY: ${APP_LLM_FACTORY:-}        # tests.doubles:env_factory = scripted test double, no provider
+    FAKE_LLM_DELAY_MS: ${FAKE_LLM_DELAY_MS:-0}
+  volumes:
+    - out:/app/code/out                          # SQLite run store + checkpoints: a Linux volume, not a bind mount
+    - ../mock_system:/app/mock_system            # mock records land in the repository's mock_system/
+    - ../data:/app/data:ro
+    - ../docs:/app/docs:ro
+    - ../schema:/app/schema:ro
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]                    # not published: only the stack talks to Redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "uvicorn app.api:app --host 0.0.0.0 --port 8000 --workers $${API_WORKERS}"]
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    <<: *app
+    command: ["sh", "-c", "celery -A app.tasks worker --loglevel=INFO --concurrency=$${CELERY_CONCURRENCY}"]
+    stop_grace_period: 30s          # unfinished runs are requeued (late ack) and resume from their checkpoint
+    healthcheck:                    # ready = this worker answers a broker ping
+      test: ["CMD", "sh", "-c", "celery -A app.tasks inspect ping -d celery@$$HOSTNAME --timeout 5"]
+      interval: 30s
+      timeout: 15s
+      start_period: 20s
+      retries: 3
+
+  flower:
+    <<: *app
+    command: ["celery", "-A", "app.tasks", "flower", "--port=5555"]
+    ports: ["127.0.0.1:${FLOWER_PORT:-5555}:5555"]
+
+  dashboard:
+    <<: *app
+    command: ["python", "-m", "app", "dashboard", "--host", "0.0.0.0", "--port", "8765"]
+    ports: ["127.0.0.1:${DASHBOARD_PORT:-8765}:8765"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  tests:
+    <<: *app
+    profiles: [test]
+    restart: "no"
+    environment:
+      <<: *env
+      REDIS_URL: redis://redis:6379/5             # separate db: the stack's own workers never take test tasks
+    command: ["python", "-m", "pytest", "-m", "integration", "-v", "-p", "no:cacheprovider"]
+
+volumes:
+  out:
+  redis-data:

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -127,6 +129,60 @@ def factory(responder: Callable, sink: list | None = None) -> Callable:
             sink.append(llm)
         return llm
     return make
+
+
+class SlowFaultyOracle(Oracle):
+    """Oracle with a per-call delay (stands in for provider latency) and injected faults: the first `fail_times`
+    calls at node `fail_at` raise sqlite3.OperationalError, and the first call at node `die_at` ends the process
+    (os._exit), i.e. a crash right after the previous node finished and was checkpointed. With `fault_dir` the
+    counts are kept in a file per alert, so they hold across worker processes and retries."""
+
+    def __init__(self, pack: DataPack, delay_s: float = 0.0, fail_at: str | None = None, fail_times: int = 0,
+                 fault_dir: str | None = None, die_at: str | None = None, stuck_at: str | None = None):
+        super().__init__(pack)
+        self.delay_s, self.fail_at, self.fail_times, self.fault_dir = delay_s, fail_at, fail_times, fault_dir
+        self.die_at, self.stuck_at = die_at, stuck_at
+        self.failed: dict[str, int] = {}
+
+    def _bump(self, alert_id: str) -> int:
+        if not self.fault_dir:
+            self.failed[alert_id] = self.failed.get(alert_id, 0) + 1
+            return self.failed[alert_id]
+        path = Path(self.fault_dir) / alert_id
+        path.parent.mkdir(parents=True, exist_ok=True)
+        count = int(path.read_text() or 0) + 1 if path.exists() else 1
+        path.write_text(str(count))
+        return count
+
+    def __call__(self, node: str, messages: list[dict], tools) -> dict:
+        if self.delay_s:
+            time.sleep(self.delay_s)
+        if node == self.die_at and self._bump(f"die-{payload(messages)['alert']['alert_id']}") == 1:
+            os._exit(137)                                  # like SIGKILL: no cleanup, no exception handlers
+        if node == self.stuck_at:                          # like a C call that never returns to Python: the soft
+            end = time.monotonic() + 120                   # time limit is swallowed, only the hard limit stops it
+            while time.monotonic() < end:
+                try:
+                    time.sleep(0.5)
+                except Exception:
+                    pass
+        if node == self.fail_at and self._bump(payload(messages)["alert"]["alert_id"]) <= self.fail_times:
+            raise sqlite3.OperationalError(f"injected transient fault at {node}")
+        return super().__call__(node, messages, tools)
+
+
+def env_factory() -> Callable:
+    """APP_LLM_FACTORY=tests.doubles:env_factory. TEST DOUBLE for the job-queue tests and benchmarks: no provider
+    call. FAKE_LLM_DELAY_MS, FAKE_FAULT_NODE, FAKE_FAULT_TIMES, FAKE_DIE_NODE, FAKE_STUCK_NODE and FAKE_FAULT_DIR
+    come from the environment."""
+    env = os.environ
+    return factory(SlowFaultyOracle(DataPack(Path(env.get("DATA_DIR") or REPO)),
+                                    delay_s=int(env.get("FAKE_LLM_DELAY_MS") or 0) / 1000,
+                                    fail_at=env.get("FAKE_FAULT_NODE") or None,
+                                    fail_times=int(env.get("FAKE_FAULT_TIMES") or 0),
+                                    fault_dir=env.get("FAKE_FAULT_DIR") or None,
+                                    die_at=env.get("FAKE_DIE_NODE") or None,
+                                    stuck_at=env.get("FAKE_STUCK_NODE") or None))
 
 
 # ---------------- mini data packs ----------------

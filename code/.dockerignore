@@ -1,0 +1,8 @@
+.venv
+.env
+out
+**/__pycache__
+.az4c
+.claude
+.cursor
+.github

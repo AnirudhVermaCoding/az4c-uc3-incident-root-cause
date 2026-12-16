@@ -146,7 +146,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     from .dashboard import create_app
-    create_app(runtime()).run(host="127.0.0.1", port=args.port, debug=False)
+    # approving calls no model, so the screen does not need provider keys
+    create_app(Runtime(Path(os.environ.get("DATA_DIR") or REPO_DIR))).run(host=args.host, port=args.port, debug=False)
     return 0
 
 
@@ -173,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_approve)
     p = sub.add_parser("dashboard", help="serve the approval screen on 127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 only inside a container published on loopback")
     p.set_defaults(func=cmd_dashboard)
     args = parser.parse_args(argv)
     try:

@@ -97,7 +97,7 @@ def test_crash_between_outbox_and_jsonl_replays_once(rt: Runtime, tmp_path: Path
     again = Runtime(REPO, out_dir=rt.out_dir, mock_dir=rt.mock_dir, llm_factory=rt.llm_factory, echo=rt.echo)
     assert len(lines(again, "itsm_incidents.jsonl")) == 1 and len(lines(again, "ops_actions.jsonl")) == 1
     assert again.replay_outbox() == 0
-    assert not (tmp_path / "S01.json").exists()                     # startup never re-creates result files
+    assert (tmp_path / "S01.json").exists()            # written under the commit lock: a committed run has its file
 
 
 def test_dashboard_requires_json_and_current_hash(rt: Runtime, tmp_path: Path):

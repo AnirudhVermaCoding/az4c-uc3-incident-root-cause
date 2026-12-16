@@ -430,9 +430,11 @@ class RunState(TypedDict, total=False):
 
 
 class IncidentDesk:
-    def __init__(self, pack: DataPack, alert: Alert, facts: dict, llm: LLM, log: Callable[[dict], None]):
+    def __init__(self, pack: DataPack, alert: Alert, facts: dict, llm: LLM, log: Callable[[dict], None],
+                 checkpointer: Any = None, thread_id: str | None = None):
         self.pack, self.alert, self.facts, self.llm, self.log = pack, alert, facts, llm, log
         self.tools = Toolbox(pack, alert, facts, log, llm.budget)
+        self.checkpointer, self.thread_id = checkpointer, thread_id
         self.graph = self._build()
 
     # ---- graph ----
@@ -450,12 +452,22 @@ class IncidentDesk:
         g.add_edge("decide", "policy_check")
         g.add_conditional_edges("policy_check", lambda s: "decide" if s.get("decide_feedback") and
                                 s.get("decide_attempts", 0) <= CONTENT_RETRIES and not s.get("failure") else END)
-        return g.compile()
+        return g.compile(checkpointer=self.checkpointer)
 
     def run(self) -> RunState:
-        return self.graph.invoke({"pending": [], "dispatched": [], "findings": {}, "unverified": {},
-                                  "revisions": 0, "decide_attempts": 0, "notes": []},
-                                 {"recursion_limit": 60})
+        start: RunState | None = {"pending": [], "dispatched": [], "findings": {}, "unverified": {},
+                                  "revisions": 0, "decide_attempts": 0, "notes": []}
+        config: dict[str, Any] = {"recursion_limit": 60}
+        if self.checkpointer is not None:
+            config["configurable"] = {"thread_id": self.thread_id}
+            saved = self.graph.get_state(config)
+            if saved.values:                           # an earlier attempt saved progress: continue from it
+                # `next` is empty both for a finished run and for a crash after a node's writes were saved but
+                # before its step was committed; invoke(None) handles both and runs nothing for a finished run
+                self.log({"kind": "resume",
+                          "from": list(saved.next) or [f"after {t.name}" for t in saved.tasks] or "finished"})
+                start = None
+        return self.graph.invoke(start, config)
 
     def _guard(self, name: str, fn):
         def node(state: RunState) -> dict:
@@ -641,7 +653,7 @@ class IncidentDesk:
             esc = {**policy._escalate("INSUFFICIENT_EVIDENCE", ["IP9"]), "escalated_because": reason}
             self.log({"kind": "decision", "source": "deterministic", "rule": "IP9", "because": reason})
             return {"proposal": esc, "decide_attempts": attempts, "decide_feedback": []}
-        if attempts == 1:
+        if attempts == 1 or not hasattr(self, "_messages"):   # a resumed run rebuilds the conversation it lost
             self._messages = [
                 _system("You are the orchestrator of an incident root-cause team. Propose the decision from the "
                         "verified specialist findings. " + ORCH_RULES + " Reply with JSON only: "
@@ -649,7 +661,7 @@ class IncidentDesk:
                         'null, "fix_target": null, "policy": ["IP.."], "other_reasons": [], "rationale": "..."}'),
                 _user({"alert": self.facts["alert"], "verified_findings": s["findings"],
                        "allowed_fixes": {k: v for k, v in self.facts["allowed"].items()}})]
-        else:
+        if attempts > 1:
             self._messages.append(_user("Policy check failed: " + "; ".join(s["decide_feedback"])))
         content = None
         try:

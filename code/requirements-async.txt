@@ -1,0 +1,9 @@
+# Optional async job path (FastAPI + Celery + Redis). The CLI needs only requirements.txt.
+-r requirements.txt
+celery[redis]==5.7.0
+redis==8.2.1
+fastapi==0.168.1
+uvicorn==0.58.0
+langgraph-checkpoint-sqlite==3.2.0
+flower==2.2.0
+fakeredis==2.41.0
