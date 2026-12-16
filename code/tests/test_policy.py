@@ -241,6 +241,19 @@ def test_ip10_revert_carries_the_recorded_old_value():
     assert result["action"] == {"setting": "cache.ttl_s", "restore_value": "300", "current_value": "3"}
 
 
+def test_s04_timeline_separates_the_earlier_inventory_failure_from_the_later_checkout_deploy():
+    facts = facts_for("ALR-0131")
+    result = policy.build_result("c", "t", facts, policy.decide(facts))
+    assert [(e["at"][11:], e["type"], e.get("ref") or e["service"], e.get("status")) for e in result["timeline"]] == [
+        ("02:17", "config_change", "CHG-7021", "supported"),
+        ("02:20", "abnormal_onset", "inventory-service", None),
+        ("02:25", "abnormal_onset", "checkout-api", None),
+        ("02:28", "deployment", "DEP-3034", "rejected"),
+        ("02:37", "alert", "ALR-0131", None)]
+    assert result["timeline"][3]["why"] == "DEP-3034 02:28 is not before checkout-api onset 02:25"
+    assert "DEP-3034" in result["citations"]
+
+
 # ---------------- all labelled cases ----------------
 
 LABELLED = [(p, REPO / "samples" / "expected" / p.name) for p in sorted((REPO / "samples").glob("*.json"))] + \

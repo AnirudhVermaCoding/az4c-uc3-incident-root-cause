@@ -268,20 +268,22 @@ class Runtime:
     def pending(self) -> list[dict[str, Any]]:
         with self._db() as db:
             rows = db.execute("SELECT run_id, case_id, proposal, proposal_hash, created_at FROM runs "
-                              "WHERE status='pending' ORDER BY created_at").fetchall()
+                              "WHERE status='pending' ORDER BY created_at, rowid").fetchall()
         return [{"run_id": r["run_id"], "case_id": r["case_id"], "created_at": r["created_at"],
                  "proposal_hash": r["proposal_hash"], "proposal": json.loads(r["proposal"])} for r in rows]
 
     def recent(self, limit: int = 15) -> list[dict[str, Any]]:
         with self._db() as db:
-            rows = db.execute("SELECT run_id, case_id, status, result, approval, updated_at FROM runs WHERE status "
-                              "IN ('finalized','rejected') ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = db.execute("SELECT run_id, case_id, status, result, proposal, approval, updated_at FROM runs WHERE "
+                              "status IN ('finalized','rejected') ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
         out = []
         for r in rows:
-            result = json.loads(r["result"]) if r["result"] else {}
+            # a rejected run has no result; show the proposal it rejected
+            result = json.loads(r["result"]) if r["result"] else \
+                json.loads(r["proposal"])["result"] if r["proposal"] else {}
             out.append({"run_id": r["run_id"], "case_id": r["case_id"], "status": r["status"],
                         "updated_at": r["updated_at"], "approval": json.loads(r["approval"] or "{}"),
-                        **{k: result.get(k) for k in ("decision", "reason_code", "fix_target")}})
+                        **{k: result.get(k) for k in ("decision", "reason_code", "fix_target")}, "result": result})
         return out
 
     # ---------------- finalize + outbox ----------------

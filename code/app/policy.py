@@ -380,6 +380,11 @@ def build_result(case_id: str, trace_id: str, facts: dict[str, Any], d: dict[str
             onset(service)
         if cause["service"] != svc:
             timeline[-1]["dependency_path"] = path
+        for c in facts["changes"]:                    # IP9: show what was ruled out, not only the winner
+            if c["ref"] != cause["ref"]:
+                timeline.append(_change_event(c, "rejected" if c["ref"] in rejected else "supported, not chosen (IP6)",
+                                              rejected.get(c["ref"])))
+                cites.append(c["ref"])
     elif reason == "MEMORY_LEAK" or "MEMORY_LEAK" in d.get("other_reasons", []):
         for service, m in facts["memory"].items():
             if m["leak"]:

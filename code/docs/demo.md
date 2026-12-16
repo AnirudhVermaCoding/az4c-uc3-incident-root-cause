@@ -10,9 +10,15 @@ Run everything from `code/` in PowerShell, with `$env:DATA_DIR='..'`.
      at 02:25. The checkout deploy `DEP-3034` (02:28) comes after the onset, so it is rejected.
    - Nothing has been written yet. `out\UC3-S04.json` does not exist and `mock_system/` has no new lines.
 2. **Approve on the screen (≈60 s).** `python -m app dashboard`, then open http://127.0.0.1:8765.
-   - The card shows the alert, the action (restore `cache.ttl_s = 300`, the recorded old value), the allowlist
-     note, the orchestrator plan, the verified timeline and the citations.
-   - Type a reviewer name and click **Approve**. The run moves to "Recent decisions".
+   - S04 is selected first under "Awaiting approval". The top of the page shows the status ("Awaiting approval.
+     Nothing has been written yet."), the action "Revert config change CHG-7021" and the exact target
+     `inventory-service · cache.ttl_s: 3 → 300 (the recorded old value)`. Below them is the plain-English why.
+   - The evidence timeline separates the two services. 02:17 CHG-7021 (Likely cause), 02:20 inventory-service
+     (Failed first), 02:25 checkout-api (Failing), 02:28 DEP-3034 (Ruled out: not before checkout's onset), 02:37
+     alert.
+   - Type a reviewer name and click **Approve**. The status changes to Approved and the run moves to "Decided".
+   - No API key? `python -m tests.fixture_dashboard` serves the same screen on scripted test-double runs (S04 and
+     S01 pending, S02 rejected, S05 missing evidence) at http://127.0.0.1:8766, with a TEST FIXTURE banner.
 3. **Show what was written (≈60 s).**
    - `out\UC3-S04.json` has `approval.status = approved, by = screen`.
    - `..\mock_system\itsm_incidents.jsonl` has one ticket; `..\mock_system\ops_actions.jsonl` has one

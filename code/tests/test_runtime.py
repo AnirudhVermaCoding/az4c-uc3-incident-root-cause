@@ -112,6 +112,56 @@ def test_dashboard_requires_json_and_current_hash(rt: Runtime, tmp_path: Path):
     assert ok.status_code == 200 and (tmp_path / "S04.json").exists()
     assert client.get("/api/recent").get_json()[0]["approval"]["by"] == "screen"
     assert client.post(url, json={"action": "approve", "proposal_hash": item["proposal_hash"]}).status_code == 409
+    assert len(lines(rt, "itsm_incidents.jsonl")) == 1 and len(lines(rt, "ops_actions.jsonl")) == 1
+
+
+def test_pending_run_has_no_final_output(rt: Runtime, tmp_path: Path):
+    run_id = rt.run(S04, tmp_path / "S04.json", mode="await")["run_id"]
+    assert [p["run_id"] for p in rt.pending()] == [run_id] and rt.recent() == []
+    assert not (tmp_path / "S04.json").exists() and not rt.mock_dir.exists()
+
+
+def test_dashboard_reject_writes_nothing_and_is_listed_with_its_proposal(rt: Runtime, tmp_path: Path):
+    run_id = rt.run(S02, tmp_path / "S02.json", mode="await")["run_id"]
+    client = create_app(rt).test_client()
+    item = client.get("/api/pending").get_json()[0]
+    res = client.post(f"/api/runs/{run_id}/decision", json={"action": "reject", "proposal_hash": item["proposal_hash"],
+                                                            "comment": "not now"})
+    assert res.status_code == 200 and res.get_json()["written"] == []
+    assert not (tmp_path / "S02.json").exists() and not rt.mock_dir.exists()
+    assert client.get("/api/pending").get_json() == []
+    recent = client.get("/api/recent").get_json()[0]
+    assert (recent["status"], recent["approval"]["status"], recent["approval"]["comment"]) == \
+        ("rejected", "rejected", "not now")
+    assert recent["result"]["fix_target"] == "CHG-7023" and "approval" not in recent["result"]
+
+
+def test_approve_is_refused_when_the_evidence_changed(rt: Runtime, tmp_path: Path, monkeypatch):
+    run_id = rt.run(S04, tmp_path / "S04.json", mode="await")["run_id"]
+    monkeypatch.setattr("app.runtime.policy.fingerprint", lambda facts: "different")
+    with pytest.raises(InputError, match="evidence changed"):
+        rt.approve(run_id, "approve")
+    assert [p["run_id"] for p in rt.pending()] == [run_id]                # back to pending, nothing written
+    assert not (tmp_path / "S04.json").exists() and not rt.mock_dir.exists()
+
+
+def test_dashboard_notice_is_escaped_and_empty_queue_serves(rt: Runtime):
+    client = create_app(rt, notice="TEST FIXTURE <b>x</b>").test_client()
+    page = client.get("/").get_data(as_text=True)
+    assert "TEST FIXTURE &lt;b&gt;x&lt;/b&gt;" in page and "<b>x</b>" not in page
+    assert client.get("/api/pending").get_json() == [] and client.get("/api/recent").get_json() == []
+    assert "No incidents are waiting for approval." in page
+
+
+def test_fixture_seeds_each_reviewer_state(tmp_path: Path):
+    from tests.fixture_dashboard import build
+    rt = build(tmp_path)
+    assert [p["case_id"] for p in rt.pending()] == ["UC3-S04", "UC3-S01"]
+    states = {r["case_id"]: r["approval"]["status"] for r in rt.recent()}
+    assert states == {"UC3-S02": "rejected", "UC3-S05": "not_required"}
+    s05 = next(r for r in rt.recent() if r["case_id"] == "UC3-S05")["result"]
+    assert any(e["type"] == "evidence_gap" for e in s05["timeline"])
+    assert len(lines(rt, "itsm_incidents.jsonl")) == 1 and lines(rt, "ops_actions.jsonl") == []
 
 
 # ---------------- CLI ----------------

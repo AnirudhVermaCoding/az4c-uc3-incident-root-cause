@@ -42,7 +42,8 @@ Run from `code/` (activate `.venv` or call `.venv\Scripts\python.exe`):
 | `python -m app dashboard [--port 8765]` | The approval screen at http://127.0.0.1:8765. |
 | `python -m app eval --cases ..\samples` | Runs every case (auto-approve; results in `out/eval/`) and scores it against `expected/`. |
 | `python -m app eval --cases tests\cases` | The same for the 23 authored cases. Also writes `tests/score.json`. |
-| `python -m pytest` | 90 offline tests that use explicit test doubles and make no network call. |
+| `python -m pytest` | 96 offline tests that use explicit test doubles. `tests/conftest.py` refuses any real HTTP request, so the suite cannot reach a provider. |
+| `python -m tests.fixture_dashboard` | A labelled test fixture: the approval screen on scripted runs at http://127.0.0.1:8766, in a temp folder. No model call. |
 
 Exit codes: `0` for a finished or pending run, `2` for bad input or configuration (unreadable case, unknown
 alert or run, missing key, repeated approve), `1` for anything unexpected. A run prints a plan → evidence →
@@ -186,10 +187,23 @@ Gemini path has not been run live: the key tried on 15 Dec got HTTP 403 (a billi
 
 ## Approval screen
 
-`python -m app dashboard` serves on 127.0.0.1 only. It lists the pending runs. For each it shows the alert, the
-proposed action and target, `needs_human`, the allowlist note, the orchestrator plan and the specialists that
-ran, the verified timeline and the citations. It has Approve and Reject buttons with an optional reviewer name
-and comment, and a read-only list of recent decisions.
+`python -m app dashboard` serves on 127.0.0.1 only. The page answers four questions, in this order:
+
+- **Has it been approved?** On the left, the queue lists the runs awaiting approval first, then recent
+  decisions. Each run has a status chip: Awaiting approval, Approved, Rejected, Auto-approved, Approval not
+  collected or No approval needed.
+- **What action is proposed?** The top of the detail view shows the status, the action in words (e.g. "Revert
+  config change CHG-7021"), the exact target (service, setting, current and restore value, or deployment and
+  version), the reason and policy, and the allowlist note.
+- **Why?** A short plain-English summary built from the verified timeline: the cause, when each service started
+  failing, the dependency path, and which candidate changes were ruled out and why. Approve and Reject sit right
+  below it, with an optional reviewer name and comment.
+- **What happened, and what supports it?** Below that come the alert, the timeline (each row is marked Alert,
+  Likely cause, Failed first, Failing, Ruled out or Evidence gap) and the citations. The orchestrator plan and
+  the specialists that ran are under "How the agents got here".
+
+A decided run can be opened from the queue to see what was written. The layout is a single column on narrow
+screens.
 
 Safety:
 
@@ -203,7 +217,8 @@ Safety:
 
 - **Result** (`--out`):
   - The official fields, plus `root_cause_service`, `root_cause_ref`, `fix_target`, `timeline` (time-ordered
-    events), `other_reasons` and `policy`.
+    events), `other_reasons` and `policy`. For a rollback or revert, the timeline also lists each candidate change
+    that was ruled out, with the reason (in S04, `DEP-3034 02:28 is not before checkout-api onset 02:25`).
   - `action`: the setting and `restore_value` for a revert, or the deployment and its version for a rollback.
   - `approval`: `{required, status}`, where status is `not_required`, `not_collected`, `auto_approved` or
     `approved`, plus `by`, `reviewer` and `at`.
